@@ -1,0 +1,9 @@
+.sessions/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.tmp
+node_modules/
+.venv/
+venv/
+.env

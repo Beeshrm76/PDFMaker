@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+      - name: Run Python test suite
+        run: python -m unittest discover -s tests -v
+      - name: Validate frontend JS modules & run client engine tests
+        run: |
+          node --check docs/js/state.js
+          node --check docs/js/api.js
+          node --check docs/js/canvasEditor.js
+          node --check docs/js/clientFilters.js
+          node --check docs/js/clientPageDetector.js
+          node --check docs/js/clientDocx.js
+          node --check docs/js/clientEngine.js
+          node --check docs/js/app.js
+          node tests/test_client_js.mjs

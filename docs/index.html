@@ -1,0 +1,737 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDFMaker Studio</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand-group" title="PDFMaker Studio">
+        <div class="brand-logo" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+            <polyline points="14 2 14 8 20 8"/>
+            <path d="M8 14h8M8 18h5"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">PDFMaker</div>
+          <span id="engine-badge" class="engine-pill" title="Active processing engine">Browser</span>
+        </div>
+      </div>
+
+      <nav class="mode-tabs" role="tablist">
+        <button id="tab-studio" class="tab-btn active" type="button" data-view="studio" title="Workspace & PDF Editor">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2"/>
+            <path d="M9 3v18M14 9h4M14 14h4"/>
+          </svg>
+          <span>Studio</span>
+          <span id="page-count-badge" class="badge">0</span>
+        </button>
+        <button id="tab-combine" class="tab-btn" type="button" data-view="combine" title="Combine Multiple PDFs">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>
+          </svg>
+          <span>Combine</span>
+        </button>
+        <button id="tab-converter" class="tab-btn" type="button" data-view="converter" title="PDF &harr; Docs Converter">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M7 16V4m0 0L3 8m4-4 4 4"/>
+            <path d="M17 8v12m0 0 4-4m-4 4-4-4"/>
+          </svg>
+          <span>PDF &harr; Docs</span>
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <label class="btn btn-grad-indigo upload-trigger" for="file-input-main" title="Upload unlimited images, PDFs, DOCX, TXT, MD">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
+          <span>Upload</span>
+        </label>
+        <input id="file-input-main" type="file" multiple accept="image/*,.pdf,.docx,.txt,.md,.markdown" hidden />
+
+        <button id="btn-open-export-docx" class="btn btn-grad-emerald" type="button" disabled title="Convert workspace to Word (.docx)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+            <polyline points="14 2 14 8 20 8"/>
+            <path d="M8 13l2 5 2-4 2 4 2-5"/>
+          </svg>
+          <span>Docs</span>
+        </button>
+
+        <button id="btn-open-export-pdf" class="btn btn-grad-coral" type="button" disabled title="Export PDF">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="7 10 12 15 17 10"/>
+            <line x1="12" y1="15" x2="12" y2="3"/>
+          </svg>
+          <span>PDF</span>
+        </button>
+
+        <button id="btn-new-session" class="btn-icon-round btn-tint-slate" type="button" title="Start New Workspace" aria-label="Start New Workspace">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14M5 12h14"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Studio View -->
+    <main id="view-studio" class="studio-grid">
+      <!-- Left Sidebar: Pages Organizer -->
+      <aside class="sidebar-left">
+        <div id="dropzone-left" class="dropzone-box">
+          <div class="dropzone-icon">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+          </div>
+          <div class="dropzone-title">Drop Unlimited Files</div>
+          <div class="dropzone-hint">Images, PDF, DOCX, TXT, MD</div>
+          <div id="upload-progress-wrap" class="upload-progress hidden">
+            <div class="progress-track"><div id="upload-progress-bar" class="progress-fill"></div></div>
+            <div id="upload-progress-text" class="progress-text">Uploading...</div>
+          </div>
+        </div>
+
+        <div class="pages-toolbar">
+          <div class="pages-toolbar-row">
+            <button id="btn-select-all" class="btn-pill btn-tint-blue" type="button" title="Select all pages">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+              <span>All</span>
+            </button>
+            <button id="btn-select-none" class="btn-pill btn-tint-slate" type="button" title="Clear page selection">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              <span>Clear</span>
+            </button>
+            <button id="btn-insert-blank" class="btn-pill btn-tint-teal" type="button" title="Insert blank page">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+              <span>Blank</span>
+            </button>
+            <button id="btn-delete-selected" class="btn-pill btn-tint-rose" type="button" disabled title="Delete selected pages">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+            </button>
+          </div>
+          <div class="range-select-row">
+            <input id="input-select-range" type="text" placeholder="Range: 1-3, 5, odd" />
+            <button id="btn-apply-select-range" class="btn-pill btn-tint-violet" type="button" title="Select page range">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="pages-list" class="pages-list">
+          <div class="empty-state-small">Drop images, PDFs, or Word files to start.</div>
+        </div>
+      </aside>
+
+      <!-- Center: Icon-Driven Spacious Toolbar + Interactive Canvas -->
+      <section class="editor-stage">
+        <div class="editor-toolbar">
+          <!-- Transform Group -->
+          <div class="tool-group">
+            <select id="transform-scope" class="compact-select" title="Apply rotation/flip scope">
+              <option value="individual">Page</option>
+              <option value="selected">Selected</option>
+              <option value="range">Range</option>
+              <option value="all">All</option>
+            </select>
+            <input id="transform-range-input" class="compact-range hidden" type="text" placeholder="1-3, 5" />
+
+            <button class="tool-icon-btn tone-cyan" data-transform="rotate_ccw" title="Rotate 90° Left" aria-label="Rotate 90° Left">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+            </button>
+            <button class="tool-icon-btn tone-cyan" data-transform="rotate_cw" title="Rotate 90° Right" aria-label="Rotate 90° Right">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+            </button>
+            <button class="tool-icon-btn tone-cyan" data-transform="rotate_180" title="Rotate 180°" aria-label="Rotate 180°">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/></svg>
+            </button>
+            <button class="tool-icon-btn tone-teal" data-transform="flip_h" title="Flip Horizontal" aria-label="Flip Horizontal">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h3"/><path d="M16 3h3a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-3"/><path d="M12 20v2M12 14v2M12 8v2M12 2v2"/></svg>
+            </button>
+            <button class="tool-icon-btn tone-teal" data-transform="flip_v" title="Flip Vertical" aria-label="Flip Vertical">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v3"/><path d="M21 16v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3"/><path d="M4 12H2M10 12H8M16 12h-2M22 12h-2"/></svg>
+            </button>
+            <button id="btn-toggle-crop" class="tool-icon-btn tone-violet" type="button" title="Crop Page" aria-label="Crop Page">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></svg>
+            </button>
+            <button class="tool-icon-btn tone-rose" data-transform="reset_transform" title="Reset Transform" aria-label="Reset Transform">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><line x1="9" y1="9" x2="15" y2="15"/><line x1="15" y1="9" x2="9" y2="15"/></svg>
+            </button>
+          </div>
+
+          <!-- Fine Straighten -->
+          <div class="tool-group" title="Fine Tilt Angle">
+            <svg class="group-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 20h18L3 4v16z"/></svg>
+            <input id="slider-fine-angle" type="range" min="-20" max="20" step="0.5" value="0" />
+            <span id="val-fine-angle" class="mono-val">0&deg;</span>
+          </div>
+
+          <!-- Edit PDF Tools (Icon Palette) -->
+          <div class="tool-group tool-palette">
+            <button class="tool-btn tone-blue active" data-tool="select" title="Select / Move / Resize" aria-label="Select">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l7.07 16.97 2.51-7.39 7.39-2.51L3 3z"/></svg>
+            </button>
+            <button class="tool-btn tone-indigo" data-tool="text" title="Add Text Box" aria-label="Add Text Box">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
+            </button>
+            <button class="tool-btn tone-cyan" data-tool="text_edit" title="Edit Existing PDF Text" aria-label="Edit Existing PDF Text">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="M15 5l4 4"/></svg>
+            </button>
+            <button class="tool-btn tone-amber" data-tool="pen" title="Freehand Pen" aria-label="Pen">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/><path d="M2 2l7.586 7.586"/></svg>
+            </button>
+            <button class="tool-btn tone-gold" data-tool="highlight" title="Highlighter" aria-label="Highlighter">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>
+            </button>
+            <button class="tool-btn tone-pink" data-tool="whiteout" title="Whiteout Eraser" aria-label="Whiteout">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>
+            </button>
+            <button class="tool-btn tone-rose" data-tool="redact" title="Black Redact" aria-label="Redact">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="12" rx="2" fill="currentColor" fill-opacity="0.35"/><line x1="3" y1="6" x2="21" y2="18"/></svg>
+            </button>
+            <button class="tool-btn tone-violet" data-tool="rect" title="Rectangle" aria-label="Rectangle">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="3" y="5" width="18" height="14" rx="2"/></svg>
+            </button>
+            <button class="tool-btn tone-violet" data-tool="arrow" title="Arrow" aria-label="Arrow">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="19" x2="19" y2="5"/><polyline points="9 5 19 5 19 15"/></svg>
+            </button>
+            <button class="tool-btn tone-violet" data-tool="line" title="Line" aria-label="Line">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="4" y1="20" x2="20" y2="4"/></svg>
+            </button>
+          </div>
+
+          <!-- Style & History -->
+          <div class="tool-group">
+            <input id="edit-color" type="color" value="#1d4ed8" title="Stroke / Text Color" />
+            <select id="edit-font-size" class="compact-select" title="Font Size">
+              <option value="11">11pt</option>
+              <option value="14">14pt</option>
+              <option value="16" selected>16pt</option>
+              <option value="20">20pt</option>
+              <option value="26">26pt</option>
+              <option value="34">34pt</option>
+            </select>
+            <select id="edit-stroke-width" class="compact-select" title="Stroke Width">
+              <option value="2">2px</option>
+              <option value="3" selected>3px</option>
+              <option value="5">5px</option>
+              <option value="8">8px</option>
+              <option value="12">12px</option>
+            </select>
+            <label class="chip-toggle" title="Bold text">
+              <input id="edit-bold" type="checkbox" />
+              <span>B</span>
+            </label>
+            <label class="chip-toggle" title="White background fill for text box">
+              <input id="edit-text-bg" type="checkbox" />
+              <span>BG</span>
+            </label>
+            <button id="btn-undo" class="tool-icon-btn tone-emerald" type="button" title="Undo" aria-label="Undo">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>
+            </button>
+            <button id="btn-redo" class="tool-icon-btn tone-sky" type="button" title="Redo" aria-label="Redo">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13"/></svg>
+            </button>
+            <button id="btn-delete-ann" class="tool-icon-btn tone-rose" type="button" title="Delete Selected Item" aria-label="Delete Selected Item">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Crop Confirm Bar -->
+        <div id="crop-bar" class="crop-bar hidden">
+          <span>Drag on the page to set crop box:</span>
+          <button id="btn-crop-apply" class="btn btn-grad-sky btn-sm" type="button">Apply Crop</button>
+          <button id="btn-crop-clear" class="btn-pill btn-tint-amber" type="button">Clear</button>
+          <button id="btn-crop-cancel" class="btn-pill btn-tint-slate" type="button">Cancel</button>
+        </div>
+
+        <!-- 4-Corner Page Boundary Confirm Bar -->
+        <div id="quad-bar" class="crop-bar hidden">
+          <span>Drag the 4 corners to remove background and flatten into a digital page:</span>
+          <button id="btn-quad-autodetect" class="btn-pill btn-tint-cyan" type="button">Re-Detect</button>
+          <button id="btn-quad-apply" class="btn btn-grad-violet btn-sm" type="button">Apply Boundary</button>
+          <button id="btn-quad-clear" class="btn-pill btn-tint-amber" type="button">Remove</button>
+          <button id="btn-quad-cancel" class="btn-pill btn-tint-slate" type="button">Cancel</button>
+        </div>
+
+        <!-- Canvas Viewport -->
+        <div id="canvas-viewport" class="canvas-viewport">
+          <div id="canvas-empty" class="canvas-empty">
+            <div class="empty-hero">
+              <div class="hero-icon">
+                <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                  <polyline points="14 2 14 8 20 8"/>
+                  <path d="M8 14h8M8 18h5"/>
+                </svg>
+              </div>
+              <h2>Create, Clean &amp; Edit PDFs</h2>
+              <p>Upload unlimited photos of handwritten notes, PDFs, or Word documents. Auto-detect page edges, remove desk background &amp; noise, edit text, combine PDFs, or export to DOCX.</p>
+              <label class="btn btn-grad-indigo btn-lg upload-trigger" for="file-input-main">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                  <polyline points="17 8 12 3 7 8"/>
+                  <line x1="12" y1="3" x2="12" y2="15"/>
+                </svg>
+                <span>Upload Unlimited Files</span>
+              </label>
+            </div>
+          </div>
+
+          <div id="page-stage" class="page-stage hidden">
+            <div id="canvas-frame" class="canvas-frame">
+              <img id="page-bg-img" alt="Active page preview" draggable="false" />
+              <div id="split-original-layer" class="split-original-layer hidden">
+                <img id="page-orig-img" alt="Original unfiltered preview" draggable="false" />
+              </div>
+              <div id="split-divider" class="split-divider hidden" title="Drag to compare Original vs Enhanced">
+                <div class="split-handle">&harr;</div>
+              </div>
+              <canvas id="annotation-canvas"></canvas>
+              <div id="native-text-overlay" class="native-text-overlay hidden"></div>
+              <div id="inline-text-box" class="inline-text-box hidden">
+                <textarea id="inline-text-input" rows="2" placeholder="Type text..."></textarea>
+                <div class="inline-text-actions">
+                  <button id="btn-inline-save" class="btn btn-grad-indigo btn-sm" type="button">Apply</button>
+                  <button id="btn-inline-cancel" class="btn-pill btn-tint-slate" type="button">Cancel</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Status & Zoom Bar -->
+        <div class="stage-footer">
+          <div id="page-status-info" class="status-info">Ready</div>
+          <div class="stage-controls">
+            <label class="chip-toggle compare-toggle" title="Toggle Before / After Split Slider">
+              <input id="chk-compare-split" type="checkbox" />
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="3" x2="12" y2="21"/><polyline points="8 8 4 12 8 16"/><polyline points="16 8 20 12 16 16"/></svg>
+              <span>Split Compare</span>
+            </label>
+            <button id="btn-zoom-out" class="tool-icon-btn tone-slate sm" type="button" title="Zoom Out" aria-label="Zoom Out">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+            </button>
+            <span id="zoom-label" class="mono-val">100%</span>
+            <button id="btn-zoom-in" class="tool-icon-btn tone-slate sm" type="button" title="Zoom In" aria-label="Zoom In">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+            </button>
+            <button id="btn-zoom-fit" class="tool-icon-btn tone-cyan sm" type="button" title="Fit to Screen" aria-label="Fit to Screen">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Sidebar: Digital Page Scanner + Handwritten Note Enhancer -->
+      <aside class="sidebar-right">
+        <div class="panel-header">
+          <div class="panel-title-row">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#a78bfa" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.912 5.813a2 2 0 0 0 1.275 1.275L21 12l-5.813 1.912a2 2 0 0 0-1.275 1.275L12 21l-1.912-5.813a2 2 0 0 0-1.275-1.275L3 12l5.813-1.912a2 2 0 0 0 1.275-1.275L12 3z"/></svg>
+            <h3>Digital Page &amp; Enhancer</h3>
+          </div>
+          <span class="panel-sub">Page boundary, white border &amp; noise removal</span>
+        </div>
+
+        <div class="panel-section">
+          <label class="section-label">Auto Page Boundary &amp; White Border</label>
+          <div class="slider-row">
+            <div class="slider-label">
+              <span>White Digital Border</span>
+              <span id="val-white-border" class="mono-val">5%</span>
+            </div>
+            <input id="sl-white-border" type="range" min="0" max="15" step="0.5" value="5" />
+          </div>
+          <label class="inline-check">
+            <input id="chk-auto-clean-paper" type="checkbox" checked />
+            <span>Clean paper background to pure white</span>
+          </label>
+          <div class="two-btn-row">
+            <button id="btn-auto-scan-page" class="btn btn-grad-violet" type="button" disabled title="Detect boundary, remove background & add white border">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><rect x="7" y="7" width="10" height="10" rx="1"/></svg>
+              <span>Auto-Scan</span>
+            </button>
+            <button id="btn-adjust-corners" class="btn btn-tint-cyan" type="button" disabled title="Adjust 4 detected corners manually">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="5" cy="5" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><circle cx="5" cy="19" r="2"/><path d="M7 5h10M19 7v10M17 19H7M5 17V7"/></svg>
+              <span>Corners</span>
+            </button>
+          </div>
+          <div class="two-btn-row">
+            <button id="btn-apply-border-only" class="btn-pill btn-tint-teal full-width" type="button" disabled>
+              <span>White Border Only</span>
+            </button>
+            <button id="btn-clear-boundary" class="btn-pill btn-tint-rose full-width" type="button" disabled>
+              <span>Reset Scan</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <label class="section-label">Handwritten Enhancement Preset</label>
+          <div id="preset-cards" class="preset-grid">
+            <button class="preset-card tone-slate active" data-preset="none" type="button">
+              <span class="preset-dot"></span>
+              <span class="preset-name">Original</span>
+              <span class="preset-desc">Unfiltered</span>
+            </button>
+            <button class="preset-card tone-sky" data-preset="handwritten_clean" type="button">
+              <span class="preset-dot"></span>
+              <span class="preset-name">Color Clean</span>
+              <span class="preset-desc">Keeps pen color</span>
+            </button>
+            <button class="preset-card tone-indigo" data-preset="handwritten_bw" type="button">
+              <span class="preset-dot"></span>
+              <span class="preset-name">B&amp;W Scan</span>
+              <span class="preset-desc">Crisp contrast</span>
+            </button>
+            <button class="preset-card tone-violet" data-preset="bleed_through_killer" type="button">
+              <span class="preset-dot"></span>
+              <span class="preset-name">Noise Killer</span>
+              <span class="preset-desc">Removes ghost text</span>
+            </button>
+            <button class="preset-card tone-teal" data-preset="grayscale_doc" type="button">
+              <span class="preset-dot"></span>
+              <span class="preset-name">Grayscale</span>
+              <span class="preset-desc">Pencil friendly</span>
+            </button>
+            <button class="preset-card tone-amber" data-preset="magic_boost" type="button">
+              <span class="preset-dot"></span>
+              <span class="preset-name">Magic Boost</span>
+              <span class="preset-desc">Fixes shadows</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <div class="section-header-row">
+            <label class="section-label">Fine-Tune Filter</label>
+            <label class="inline-check">
+              <input id="chk-live-preview" type="checkbox" checked />
+              <span>Live</span>
+            </label>
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <span>Background Text / Noise Removal</span>
+              <span id="val-noise" class="mono-val">65</span>
+            </div>
+            <input id="sl-noise" type="range" min="0" max="100" value="65" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <span>Paper White Balance</span>
+              <span id="val-wb" class="mono-val">78</span>
+            </div>
+            <input id="sl-wb" type="range" min="0" max="100" value="78" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <span>Stroke Contrast</span>
+              <span id="val-contrast" class="mono-val">62</span>
+            </div>
+            <input id="sl-contrast" type="range" min="0" max="100" value="62" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <span>Ink Darkness</span>
+              <span id="val-darkness" class="mono-val">65</span>
+            </div>
+            <input id="sl-darkness" type="range" min="0" max="100" value="65" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <span>Sharpness</span>
+              <span id="val-sharpness" class="mono-val">38</span>
+            </div>
+            <input id="sl-sharpness" type="range" min="0" max="100" value="38" />
+          </div>
+
+          <div class="checkbox-stack">
+            <label class="inline-check">
+              <input id="chk-remove-lines" type="checkbox" />
+              <span>Suppress faint ruled / grid lines</span>
+            </label>
+            <label class="inline-check">
+              <input id="chk-preserve-color" type="checkbox" checked />
+              <span>Preserve ink color (blue/red/green)</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <label class="section-label">Apply Scope</label>
+          <div class="scope-options">
+            <label class="scope-radio">
+              <input type="radio" name="filter-scope" value="individual" checked />
+              <span>Current Page (Individual)</span>
+            </label>
+            <label class="scope-radio">
+              <input type="radio" name="filter-scope" value="selected" />
+              <span>Selected Pages (<span id="selected-count-label">0</span>)</span>
+            </label>
+            <label class="scope-radio">
+              <input type="radio" name="filter-scope" value="range" />
+              <span>Certain Range</span>
+            </label>
+            <div id="filter-range-box" class="range-input-wrap hidden">
+              <input id="input-filter-range" type="text" placeholder="e.g. 1-3, 5, 8-10, odd, even" />
+              <div id="filter-range-preview" class="range-help">Enter 1-based page numbers or ranges</div>
+            </div>
+            <label class="scope-radio">
+              <input type="radio" name="filter-scope" value="all" />
+              <span>All Pages</span>
+            </label>
+          </div>
+
+          <div class="apply-actions">
+            <button id="btn-apply-filter" class="btn btn-grad-sky full-width" type="button" disabled>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg>
+              <span>Apply Filter</span>
+            </button>
+            <button id="btn-reset-filter" class="btn btn-tint-rose full-width" type="button" disabled>
+              <span>Reset Filter on Scope</span>
+            </button>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Dedicated Combine PDFs View -->
+    <main id="view-combine" class="converter-view hidden">
+      <div class="combine-shell">
+        <div class="conv-card">
+          <div class="conv-badge badge-amber">MERGE &amp; COMBINE PDFs</div>
+          <h2>Combine Multiple PDFs</h2>
+          <p>Upload unlimited PDFs, reorder them, set optional page ranges per file (e.g. <code>1-3, 5</code>), and merge cleanly into one PDF.</p>
+
+          <div id="combine-dropzone" class="dropzone-box">
+            <div class="dropzone-icon">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            </div>
+            <div class="dropzone-title">+ Add PDF Files to Combine (No Limit)</div>
+            <div class="dropzone-hint">Click or drop multiple .pdf files here</div>
+            <input id="combine-file-input" type="file" accept=".pdf" multiple hidden />
+          </div>
+
+          <div id="combine-list" class="combine-list">
+            <div class="empty-state-small">No PDFs added yet. Add 2 or more PDF files to combine.</div>
+          </div>
+
+          <div class="two-col">
+            <label class="field-label">Output Filename
+              <input id="combine-out-name" type="text" value="combined_document.pdf" />
+            </label>
+            <label class="inline-check" style="align-self:end; padding-bottom:10px;">
+              <input id="combine-bookmarks" type="checkbox" checked />
+              <span>Add bookmarks per PDF</span>
+            </label>
+          </div>
+
+          <div class="two-btn-row">
+            <button id="btn-combine-download" class="btn btn-grad-amber" type="button" disabled>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>Combine &amp; Download</span>
+            </button>
+            <button id="btn-combine-to-workspace" class="btn btn-grad-indigo" type="button" disabled>
+              <span>Combine &amp; Open in Studio</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Dedicated PDF <-> Docs Converter View -->
+    <main id="view-converter" class="converter-view hidden">
+      <div class="converter-cards">
+        <section class="conv-card">
+          <div class="conv-badge badge-emerald">PDF &rarr; DOCX</div>
+          <h2>PDF to Docs Converter</h2>
+          <p>Convert any PDF file into an editable Word (<code>.docx</code>) document with text extraction and crisp page fallback for scans.</p>
+          <form id="form-pdf-to-docs" class="conv-form">
+            <label class="file-drop-mini">
+              <span>Choose a PDF file</span>
+              <input id="conv-pdf-file" type="file" accept=".pdf" required />
+              <span id="conv-pdf-name" class="file-chosen">No file selected</span>
+            </label>
+            <label class="field-label">
+              Conversion Mode
+              <select id="conv-pdf-mode">
+                <option value="auto" selected>Auto (Editable text + visual fallback)</option>
+                <option value="editable">Editable Text &amp; Tables</option>
+                <option value="hybrid">Hybrid (Text + Page Images)</option>
+                <option value="visual">Exact Visual Pages in Word</option>
+              </select>
+            </label>
+            <label class="field-label">
+              Page Range (optional)
+              <input id="conv-pdf-range" type="text" placeholder="e.g. 1-4, 6" />
+            </label>
+            <button class="btn btn-grad-emerald full-width" type="submit">Convert PDF to .docx</button>
+          </form>
+        </section>
+
+        <section class="conv-card">
+          <div class="conv-badge badge-coral">DOCX / MD / TXT &rarr; PDF</div>
+          <h2>Docs to PDF Converter</h2>
+          <p>Convert Word documents (<code>.docx</code>), Markdown (<code>.md</code>), or plain text files (<code>.txt</code>) into printable PDFs.</p>
+          <form id="form-docs-to-pdf" class="conv-form">
+            <label class="file-drop-mini">
+              <span>Choose a .docx, .md, or .txt file</span>
+              <input id="conv-doc-file" type="file" accept=".docx,.txt,.md,.markdown" required />
+              <span id="conv-doc-name" class="file-chosen">No file selected</span>
+            </label>
+            <label class="field-label">
+              Output Page Size
+              <select id="conv-doc-size">
+                <option value="a4" selected>A4</option>
+                <option value="letter">US Letter</option>
+                <option value="legal">US Legal</option>
+              </select>
+            </label>
+            <button class="btn btn-grad-coral full-width" type="submit">Convert Docs to .pdf</button>
+          </form>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Export PDF Modal -->
+  <div id="modal-export-pdf" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Export PDF</h3>
+        <button class="modal-close" data-close="modal-export-pdf" type="button">&times;</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label">Filename
+          <input id="exp-pdf-name" type="text" value="pdfmaker_document.pdf" />
+        </label>
+        <div class="two-col">
+          <label class="field-label">Scope
+            <select id="exp-pdf-scope">
+              <option value="all" selected>All Pages</option>
+              <option value="individual">Current Page Only</option>
+              <option value="selected">Selected Pages</option>
+              <option value="range">Page Range</option>
+            </select>
+          </label>
+          <label class="field-label">Page Range
+            <input id="exp-pdf-range" type="text" placeholder="e.g. 1-5, 8" disabled />
+          </label>
+        </div>
+        <div class="two-col">
+          <label class="field-label">Page Size
+            <select id="exp-pdf-size">
+              <option value="original" selected>Original Aspect</option>
+              <option value="a4">A4</option>
+              <option value="letter">US Letter</option>
+              <option value="legal">US Legal</option>
+            </select>
+          </label>
+          <label class="field-label">Orientation
+            <select id="exp-pdf-orient">
+              <option value="auto" selected>Auto</option>
+              <option value="portrait">Portrait</option>
+              <option value="landscape">Landscape</option>
+            </select>
+          </label>
+        </div>
+        <div class="two-col">
+          <label class="field-label">Margin (pt)
+            <input id="exp-pdf-margin" type="number" min="0" max="72" value="0" />
+          </label>
+          <label class="field-label">Quality (DPI)
+            <select id="exp-pdf-dpi">
+              <option value="150">Standard (150 DPI)</option>
+              <option value="200" selected>High (200 DPI)</option>
+              <option value="300">Print (300 DPI)</option>
+            </select>
+          </label>
+        </div>
+        <label class="field-label">Optional Watermark
+          <input id="exp-pdf-watermark" type="text" placeholder="e.g. CONFIDENTIAL or Draft" />
+        </label>
+        <label class="inline-check">
+          <input id="exp-pdf-numbers" type="checkbox" />
+          <span>Add page numbers (Page X of Y)</span>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-tint-slate" data-close="modal-export-pdf" type="button">Cancel</button>
+        <button id="btn-confirm-export-pdf" class="btn btn-grad-coral" type="button">Download PDF</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Export / Convert to Docs Modal -->
+  <div id="modal-export-docx" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Convert Workspace to Docs (.docx)</h3>
+        <button class="modal-close" data-close="modal-export-docx" type="button">&times;</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label">Filename
+          <input id="exp-docx-name" type="text" value="pdfmaker_document.docx" />
+        </label>
+        <div class="two-col">
+          <label class="field-label">Scope
+            <select id="exp-docx-scope">
+              <option value="all" selected>All Pages</option>
+              <option value="individual">Current Page Only</option>
+              <option value="selected">Selected Pages</option>
+              <option value="range">Page Range</option>
+            </select>
+          </label>
+          <label class="field-label">Page Range
+            <input id="exp-docx-range" type="text" placeholder="e.g. 1-5, 8" disabled />
+          </label>
+        </div>
+        <label class="field-label">Conversion Mode
+          <select id="exp-docx-mode">
+            <option value="auto" selected>Auto (Editable text for native PDFs, Crisp Images for scans/filtered)</option>
+            <option value="editable">Editable Text &amp; Tables</option>
+            <option value="hybrid">Hybrid (Text + Enhanced Page Images)</option>
+            <option value="visual">Visual Pages (embed enhanced &amp; edited pages)</option>
+          </select>
+        </label>
+        <label class="field-label">Document Title (optional)
+          <input id="exp-docx-title" type="text" placeholder="Optional Word document heading" />
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-tint-slate" data-close="modal-export-docx" type="button">Cancel</button>
+        <button id="btn-confirm-export-docx" class="btn btn-grad-emerald" type="button">Download .docx</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <!-- Local vendored PDF & ZIP libraries for offline / GitHub Pages support -->
+  <script src="./vendor/pdf-lib.min.js"></script>
+  <script src="./vendor/jszip.min.js"></script>
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
