@@ -51,6 +51,26 @@ export function parsePageRangeClient(expr, totalPages) {
   return { indices: Array.from(out).sort((a, b) => a - b), error: null };
 }
 
+export function resolveScopePageIds(spec, pages) {
+  if (!pages || !pages.length) return [];
+  const scope = spec?.scope || "individual";
+  if (scope === "all") return pages.map((p) => p.id);
+  if (scope === "individual") {
+    if (!spec.page_id) return [pages[0].id];
+    return pages.some((p) => p.id === spec.page_id) ? [spec.page_id] : [];
+  }
+  if (scope === "selected") {
+    const sel = new Set(spec.page_ids || []);
+    return pages.filter((p) => sel.has(p.id)).map((p) => p.id);
+  }
+  if (scope === "range") {
+    const { indices, error } = parsePageRangeClient(spec.page_range || "all", pages.length);
+    if (error) throw new Error(error);
+    return indices.map((i) => pages[i].id);
+  }
+  return [];
+}
+
 export class WorkspaceState {
   constructor() {
     this.session = null;
@@ -58,8 +78,9 @@ export class WorkspaceState {
     this.activePageId = null;
     this.selectedPageIds = new Set();
     this.zoom = 1.0;
+    this.actualSize = false;
     this.fitZoom = 1.0;
-    this.cacheBust = Date.now();
+    this.pageVersions = new Map();
     this.history = new Map(); // pageId -> { undo: [], redo: [] }
   }
 
@@ -71,20 +92,44 @@ export class WorkspaceState {
     return this.pages.find((p) => p.id === this.activePageId) || null;
   }
 
-  setSession(session) {
+  getPageVersion(pageId) {
+    return this.pageVersions.get(pageId) || 1;
+  }
+
+  bumpPageVersions(pageIds) {
+    for (const id of pageIds || []) {
+      this.pageVersions.set(id, (this.pageVersions.get(id) || 1) + 1);
+    }
+  }
+
+  setSession(session, changedPageIds = null) {
     this.session = session;
     const validIds = new Set(this.pages.map((p) => p.id));
     for (const id of Array.from(this.selectedPageIds)) {
       if (!validIds.has(id)) this.selectedPageIds.delete(id);
     }
+    for (const id of validIds) {
+      if (!this.pageVersions.has(id)) this.pageVersions.set(id, 1);
+    }
+    if (Array.isArray(changedPageIds)) {
+      this.bumpPageVersions(changedPageIds);
+    }
     if (!this.activePageId || !validIds.has(this.activePageId)) {
       this.activePageId = this.pages[0]?.id || null;
     }
-    this.cacheBust = Date.now();
+  }
+
+  mergeUpdatedPages(updatedPages, changedPageIds = null) {
+    if (!this.session || !updatedPages) return;
+    const byId = new Map(updatedPages.map((p) => [p.id, p]));
+    this.session.pages = this.session.pages.map((p) => byId.get(p.id) || p);
+    if (Array.isArray(changedPageIds)) {
+      this.bumpPageVersions(changedPageIds);
+    }
   }
 
   bumpCache() {
-    this.cacheBust = Date.now();
+    this.bumpPageVersions(this.pages.map((p) => p.id));
   }
 
   pushUndo(pageId, annotationsSnapshot) {

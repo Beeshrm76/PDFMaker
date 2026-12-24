@@ -13,10 +13,186 @@ function hexToRgba(hex, alpha = 1.0) {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
+function clamp01(v) {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function pointInQuad(pt, quad) {
+  let inside = false;
+  for (let i = 0, j = quad.length - 1; i < quad.length; j = i++) {
+    const xi = quad[i][0], yi = quad[i][1];
+    const xj = quad[j][0], yj = quad[j][1];
+    const intersect = (yi > pt.y) !== (yj > pt.y) &&
+      pt.x < ((xj - xi) * (pt.y - yi)) / ((yj - yi) || 1e-9) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+export function hitTestQuad(ptNorm, quadPts, cssWidth, cssHeight) {
+  if (!quadPts || quadPts.length !== 4 || !cssWidth || !cssHeight) return null;
+  const px = ptNorm.x * cssWidth;
+  const py = ptNorm.y * cssHeight;
+  const ptsPx = quadPts.map(([qx, qy]) => [qx * cssWidth, qy * cssHeight]);
+
+  // 1. Check 4 corner handles first
+  let bestCorner = -1;
+  let bestCornerDist = 17;
+  for (let i = 0; i < 4; i++) {
+    const d = Math.hypot(px - ptsPx[i][0], py - ptsPx[i][1]);
+    if (d < bestCornerDist) {
+      bestCornerDist = d;
+      bestCorner = i;
+    }
+  }
+  if (bestCorner >= 0) {
+    return { type: "corner", index: bestCorner, cursor: "grab" };
+  }
+
+  // 2. Check 4 boundary lines (edges 0-1, 1-2, 2-3, 3-0)
+  let bestEdge = -1;
+  let bestEdgeDist = 14;
+  let bestCursor = "move";
+  for (let edgeIdx = 0; edgeIdx < 4; edgeIdx++) {
+    const aIdx = edgeIdx;
+    const bIdx = (edgeIdx + 1) % 4;
+    const ax = ptsPx[aIdx][0], ay = ptsPx[aIdx][1];
+    const bx = ptsPx[bIdx][0], by = ptsPx[bIdx][1];
+    const vx = bx - ax, vy = by - ay;
+    const len2 = vx * vx + vy * vy;
+    const t = len2 > 1e-6 ? Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / len2)) : 0;
+    const nx = ax + t * vx;
+    const ny = ay + t * vy;
+    const d = Math.hypot(px - nx, py - ny);
+    if (d < bestEdgeDist) {
+      bestEdgeDist = d;
+      bestEdge = edgeIdx;
+      const avx = Math.abs(vx), avy = Math.abs(vy);
+      if (avx >= 2.2 * avy) bestCursor = "ns-resize";
+      else if (avy >= 2.2 * avx) bestCursor = "ew-resize";
+      else bestCursor = vx * vy >= 0 ? "nesw-resize" : "nwse-resize";
+    }
+  }
+  if (bestEdge >= 0) {
+    return {
+      type: "edge",
+      index: bestEdge,
+      aIdx: bestEdge,
+      bIdx: (bestEdge + 1) % 4,
+      cursor: bestCursor,
+    };
+  }
+
+  // 3. Inside quad body drags entire boundary shape
+  if (pointInQuad(ptNorm, quadPts)) {
+    return { type: "move", index: -1, cursor: "move" };
+  }
+  return null;
+}
+
+export function applyQuadDrag(origQuad, target, startNorm, curNorm, cssWidth, cssHeight) {
+  const next = origQuad.map((p) => [p[0], p[1]]);
+  if (!target || !cssWidth || !cssHeight) return next;
+
+  if (target.type === "corner") {
+    next[target.index] = [clamp01(curNorm.x), clamp01(curNorm.y)];
+    return next;
+  }
+
+  if (target.type === "move") {
+    let minX = 1, maxX = 0, minY = 1, maxY = 0;
+    for (const [qx, qy] of origQuad) {
+      if (qx < minX) minX = qx;
+      if (qx > maxX) maxX = qx;
+      if (qy < minY) minY = qy;
+      if (qy > maxY) maxY = qy;
+    }
+    const dx = Math.max(-minX, Math.min(1 - maxX, curNorm.x - startNorm.x));
+    const dy = Math.max(-minY, Math.min(1 - maxY, curNorm.y - startNorm.y));
+    return origQuad.map(([qx, qy]) => [clamp01(qx + dx), clamp01(qy + dy)]);
+  }
+
+  if (target.type === "edge") {
+    const a = origQuad[target.aIdx];
+    const b = origQuad[target.bIdx];
+    const ax = a[0] * cssWidth, ay = a[1] * cssHeight;
+    const bx = b[0] * cssWidth, by = b[1] * cssHeight;
+    const ex = bx - ax, ey = by - ay;
+    const elen = Math.hypot(ex, ey);
+    const dxPx = (curNorm.x - startNorm.x) * cssWidth;
+    const dyPx = (curNorm.y - startNorm.y) * cssHeight;
+
+    if (elen < 2) {
+      next[target.aIdx] = [clamp01(a[0] + dxPx / cssWidth), clamp01(a[1] + dyPx / cssHeight)];
+      next[target.bIdx] = [clamp01(b[0] + dxPx / cssWidth), clamp01(b[1] + dyPx / cssHeight)];
+      return next;
+    }
+
+    // Move edge strictly along its perpendicular normal so the boundary line stays parallel/straight
+    const nx = -ey / elen;
+    const ny = ex / elen;
+    let s = dxPx * nx + dyPx * ny;
+
+    let minS = -1e9;
+    let maxS = 1e9;
+    const constrainCoord = (coord, nComp, maxVal) => {
+      if (Math.abs(nComp) <= 1e-6) return;
+      const t0 = -coord / nComp;
+      const t1 = (maxVal - coord) / nComp;
+      const lo = Math.min(t0, t1);
+      const hi = Math.max(t0, t1);
+      minS = Math.max(minS, lo);
+      maxS = Math.min(maxS, hi);
+    };
+    constrainCoord(ax, nx, cssWidth);
+    constrainCoord(bx, nx, cssWidth);
+    constrainCoord(ay, ny, cssHeight);
+    constrainCoord(by, ny, cssHeight);
+    if (minS <= maxS) {
+      s = Math.max(minS, Math.min(maxS, s));
+    }
+
+    next[target.aIdx] = [clamp01((ax + s * nx) / cssWidth), clamp01((ay + s * ny) / cssHeight)];
+    next[target.bIdx] = [clamp01((bx + s * nx) / cssWidth), clamp01((by + s * ny) / cssHeight)];
+    return next;
+  }
+
+  return next;
+}
+
+export function straightenQuadToRect(quadPts) {
+  if (!quadPts || quadPts.length !== 4) {
+    return [[0.06, 0.06], [0.94, 0.06], [0.94, 0.94], [0.06, 0.94]];
+  }
+  let minX = 1, maxX = 0, minY = 1, maxY = 0;
+  for (const [qx, qy] of quadPts) {
+    if (qx < minX) minX = qx;
+    if (qx > maxX) maxX = qx;
+    if (qy < minY) minY = qy;
+    if (qy > maxY) maxY = qy;
+  }
+  minX = clamp01(minX);
+  maxX = clamp01(maxX);
+  minY = clamp01(minY);
+  maxY = clamp01(maxY);
+  if (maxX - minX < 0.04) {
+    const cx = clamp01((minX + maxX) * 0.5);
+    minX = clamp01(cx - 0.02);
+    maxX = clamp01(cx + 0.02);
+  }
+  if (maxY - minY < 0.04) {
+    const cy = clamp01((minY + maxY) * 0.5);
+    minY = clamp01(cy - 0.02);
+    maxY = clamp01(cy + 0.02);
+  }
+  return [[minX, minY], [maxX, minY], [maxX, maxY], [minX, maxY]];
+}
+
 export class CanvasEditor {
   constructor({
     canvas,
     frame,
+    viewport,
     inlineBox,
     inlineInput,
     onAnnotationsChanged,
@@ -25,12 +201,14 @@ export class CanvasEditor {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d");
     this.frame = frame;
+    this.viewport = viewport;
     this.inlineBox = inlineBox;
     this.inlineInput = inlineInput;
     this.onAnnotationsChanged = onAnnotationsChanged;
     this.onBeforeMutate = onBeforeMutate;
 
     this.tool = "select";
+    this.spacePressed = false;
     this.style = {
       color: "#1d4ed8",
       fontSize: 16,
@@ -45,6 +223,7 @@ export class CanvasEditor {
     this.cropRect = null; // {x, y, w, h} normalized
     this.quadMode = false;
     this.quadPts = null; // [[tlx,tly], [trx,try], [brx,bry], [blx,bly]] normalized
+    this.hoverQuadPart = null;
     this.draft = null;
     this.dragAction = null; // { mode: 'move'|'resize'|'draw'|'crop'|'quad', ... }
     this.pendingTextEdit = null; // { mode: 'new'|'edit'|'replace', ... }
@@ -65,7 +244,8 @@ export class CanvasEditor {
     if (tool !== "select") {
       this.selectedId = null;
     }
-    this.canvas.style.cursor = tool === "select" ? "default" : tool === "text" ? "text" : "crosshair";
+    this.canvas.style.cursor =
+      tool === "pan" ? "grab" : tool === "select" ? "default" : tool === "text" ? "text" : "crosshair";
     this.render();
   }
 
@@ -80,10 +260,17 @@ export class CanvasEditor {
   setQuadMode(enabled, existingQuad = null) {
     this.quadMode = enabled;
     if (enabled) this.cropMode = false;
+    this.hoverQuadPart = null;
     this.quadPts = existingQuad && existingQuad.length === 4
       ? existingQuad.map((p) => [p[0], p[1]])
       : [[0.06, 0.06], [0.94, 0.06], [0.94, 0.94], [0.06, 0.94]];
-    this.canvas.style.cursor = enabled ? "grab" : this.tool === "select" ? "default" : "crosshair";
+    this.canvas.style.cursor = enabled ? "default" : this.tool === "select" ? "default" : "crosshair";
+    this.render();
+  }
+
+  straightenQuad() {
+    if (!this.quadMode || !this.quadPts) return;
+    this.quadPts = straightenQuadToRect(this.quadPts);
     this.render();
   }
 
@@ -171,21 +358,36 @@ export class CanvasEditor {
   _bindEvents() {
     this.canvas.addEventListener("pointerdown", (ev) => {
       if (!this.cssWidth || !this.cssHeight) return;
+
+      // Panning via Hand tool, Space+Drag, or middle mouse button
+      if ((this.tool === "pan" || this.spacePressed || ev.button === 1) && this.viewport && !this.cropMode && !this.quadMode) {
+        this.canvas.setPointerCapture(ev.pointerId);
+        this.canvas.style.cursor = "grabbing";
+        this.dragAction = {
+          mode: "pan",
+          startClientX: ev.clientX,
+          startClientY: ev.clientY,
+          origScrollLeft: this.viewport.scrollLeft,
+          origScrollTop: this.viewport.scrollTop,
+        };
+        return;
+      }
+
       const pt = this._normPoint(ev);
 
       if (this.quadMode && this.quadPts) {
-        let bestIdx = -1;
-        let bestDist = 0.045;
-        this.quadPts.forEach((p, idx) => {
-          const d = Math.hypot(pt.x - p[0], pt.y - p[1]);
-          if (d < bestDist) {
-            bestDist = d;
-            bestIdx = idx;
-          }
-        });
-        if (bestIdx >= 0) {
+        const hit = hitTestQuad(pt, this.quadPts, this.cssWidth, this.cssHeight);
+        if (hit) {
+          this.hoverQuadPart = hit;
           this.canvas.setPointerCapture(ev.pointerId);
-          this.dragAction = { mode: "quad", cornerIdx: bestIdx };
+          this.canvas.style.cursor = hit.type === "corner" ? "grabbing" : hit.cursor;
+          this.dragAction = {
+            mode: "quad",
+            target: hit,
+            startNorm: pt,
+            origQuad: this.quadPts.map((p) => [p[0], p[1]]),
+          };
+          this.render();
         }
         return;
       }
@@ -282,12 +484,36 @@ export class CanvasEditor {
     });
 
     this.canvas.addEventListener("pointermove", (ev) => {
-      if (!this.dragAction) return;
       const pt = this._normPoint(ev);
 
+      if (!this.dragAction) {
+        if (this.quadMode && this.quadPts) {
+          const hit = hitTestQuad(pt, this.quadPts, this.cssWidth, this.cssHeight);
+          const changed =
+            (hit?.type ?? null) !== (this.hoverQuadPart?.type ?? null) ||
+            (hit?.index ?? -1) !== (this.hoverQuadPart?.index ?? -1);
+          this.hoverQuadPart = hit;
+          this.canvas.style.cursor = hit ? hit.cursor : "default";
+          if (changed) this.render();
+        }
+        return;
+      }
+
+      if (this.dragAction.mode === "pan" && this.viewport) {
+        this.viewport.scrollLeft = this.dragAction.origScrollLeft - (ev.clientX - this.dragAction.startClientX);
+        this.viewport.scrollTop = this.dragAction.origScrollTop - (ev.clientY - this.dragAction.startClientY);
+        return;
+      }
+
       if (this.dragAction.mode === "quad" && this.quadPts) {
-        const idx = this.dragAction.cornerIdx;
-        this.quadPts[idx] = [pt.x, pt.y];
+        this.quadPts = applyQuadDrag(
+          this.dragAction.origQuad,
+          this.dragAction.target,
+          this.dragAction.startNorm,
+          pt,
+          this.cssWidth,
+          this.cssHeight
+        );
         this.render();
         return;
       }
@@ -360,6 +586,17 @@ export class CanvasEditor {
       const mode = this.dragAction.mode;
       this.dragAction = null;
 
+      if (mode === "quad") {
+        this.canvas.style.cursor = this.hoverQuadPart ? this.hoverQuadPart.cursor : "default";
+        this.render();
+        return;
+      }
+
+      if (mode === "pan") {
+        this.canvas.style.cursor = this.tool === "pan" ? "grab" : this.tool === "select" ? "default" : "crosshair";
+        return;
+      }
+
       if (mode === "move" || mode === "resize") {
         this.onAnnotationsChanged?.(this.annotations);
         return;
@@ -385,6 +622,13 @@ export class CanvasEditor {
 
     this.canvas.addEventListener("pointerup", finishDrag);
     this.canvas.addEventListener("pointercancel", finishDrag);
+    this.canvas.addEventListener("pointerleave", () => {
+      if (!this.dragAction && this.quadMode && this.hoverQuadPart) {
+        this.hoverQuadPart = null;
+        this.canvas.style.cursor = "default";
+        this.render();
+      }
+    });
 
     this.canvas.addEventListener("dblclick", (ev) => {
       if (this.cropMode) return;
@@ -596,9 +840,10 @@ export class CanvasEditor {
       }
     }
 
-    // Quad 4-corner boundary overlay
+    // Quad 4-corner + draggable boundary lines overlay
     if (this.quadMode && this.quadPts && this.quadPts.length === 4) {
       const ptsPx = this.quadPts.map(([qx, qy]) => [qx * w, qy * h]);
+      const activePart = this.dragAction?.mode === "quad" ? this.dragAction.target : this.hoverQuadPart;
       ctx.save();
       // Shade outside the quad using evenodd fill
       ctx.beginPath();
@@ -611,26 +856,57 @@ export class CanvasEditor {
       ctx.fillStyle = "rgba(2, 6, 23, 0.58)";
       ctx.fill("evenodd");
 
-      ctx.beginPath();
-      ctx.moveTo(ptsPx[0][0], ptsPx[0][1]);
-      ctx.lineTo(ptsPx[1][0], ptsPx[1][1]);
-      ctx.lineTo(ptsPx[2][0], ptsPx[2][1]);
-      ctx.lineTo(ptsPx[3][0], ptsPx[3][1]);
-      ctx.closePath();
-      ctx.strokeStyle = "#38bdf8";
-      ctx.lineWidth = 2.2;
-      ctx.stroke();
+      // Draw each of the 4 boundary lines + midpoint bar handle so straight edges can be dragged directly
+      for (let edgeIdx = 0; edgeIdx < 4; edgeIdx++) {
+        const a = ptsPx[edgeIdx];
+        const b = ptsPx[(edgeIdx + 1) % 4];
+        const isEdgeActive = activePart?.type === "edge" && activePart.index === edgeIdx;
+        const isMoveActive = activePart?.type === "move";
+
+        ctx.beginPath();
+        ctx.moveTo(a[0], a[1]);
+        ctx.lineTo(b[0], b[1]);
+        ctx.strokeStyle = isEdgeActive ? "#facc15" : isMoveActive ? "#7dd3fc" : "#38bdf8";
+        ctx.lineWidth = isEdgeActive ? 3.5 : 2.2;
+        ctx.stroke();
+
+        // Oriented pill bar at edge midpoint
+        const mx = (a[0] + b[0]) * 0.5;
+        const my = (a[1] + b[1]) * 0.5;
+        const angle = Math.atan2(b[1] - a[1], b[0] - a[0]);
+        const segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        if (segLen >= 34) {
+          ctx.save();
+          ctx.translate(mx, my);
+          ctx.rotate(angle);
+          const barW = Math.min(28, Math.max(14, segLen * 0.16));
+          const barH = 7;
+          ctx.beginPath();
+          if (typeof ctx.roundRect === "function") {
+            ctx.roundRect(-barW / 2, -barH / 2, barW, barH, 3.5);
+          } else {
+            ctx.rect(-barW / 2, -barH / 2, barW, barH);
+          }
+          ctx.fillStyle = isEdgeActive ? "#facc15" : "#0ea5e9";
+          ctx.fill();
+          ctx.lineWidth = 1.6;
+          ctx.strokeStyle = "#ffffff";
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
 
       const labels = ["TL", "TR", "BR", "BL"];
       ptsPx.forEach(([px, py], i) => {
+        const isCornerActive = activePart?.type === "corner" && activePart.index === i;
         ctx.beginPath();
-        ctx.arc(px, py, 9, 0, Math.PI * 2);
-        ctx.fillStyle = "#3b82f6";
+        ctx.arc(px, py, isCornerActive ? 10.5 : 9, 0, Math.PI * 2);
+        ctx.fillStyle = isCornerActive ? "#facc15" : "#3b82f6";
         ctx.fill();
         ctx.lineWidth = 2;
         ctx.strokeStyle = "#ffffff";
         ctx.stroke();
-        ctx.fillStyle = "#ffffff";
+        ctx.fillStyle = isCornerActive ? "#0f172a" : "#ffffff";
         ctx.font = "bold 9px sans-serif";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";

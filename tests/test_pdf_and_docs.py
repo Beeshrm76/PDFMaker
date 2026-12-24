@@ -348,6 +348,11 @@ class PdfMakerEndToEndTests(unittest.TestCase):
         r = requests.get(f"{self.base_url}/", timeout=5)
         self.assertEqual(r.status_code, 200)
         self.assertIn("PDFMaker Studio", r.text)
+        self.assertIn("no-cache", r.headers.get("Cache-Control", ""))
+
+        r_js = requests.get(f"{self.base_url}/js/app.js", timeout=5)
+        self.assertEqual(r_js.status_code, 200)
+        self.assertIn("no-cache", r_js.headers.get("Cache-Control", ""))
 
     def test_over_1000_files_single_upload(self):
         """Ensure upload genuinely has no 1000-file Starlette limit."""
@@ -433,6 +438,103 @@ class PdfMakerEndToEndTests(unittest.TestCase):
             p1_txt = d[1].get_text("text")
             self.assertIn("Updated Title Here", p1_txt)
             self.assertNotIn("Sample Heading Page 1", p1_txt)
+
+    def test_download_token_endpoint_and_sanitized_filename(self):
+        sess = requests.post(f"{self.base_url}/api/sessions", timeout=10).json()
+        sid = sess["session_id"]
+        files = [("files", (f"p_{i}.png", _png_bytes(400, 560), "image/png")) for i in range(4)]
+        up = requests.post(f"{self.base_url}/api/sessions/{sid}/upload", files=files, timeout=15)
+        self.assertEqual(up.status_code, 200)
+
+        requests.post(
+            f"{self.base_url}/api/sessions/{sid}/filter",
+            json={"scope": "all", "filter": {"preset": "handwritten_clean", "sharpness": 40}},
+            timeout=15,
+        )
+
+        # Export PDF with quotes/path in filename -> sanitized + X-Download-Token works
+        pdf_res = requests.post(
+            f"{self.base_url}/api/sessions/{sid}/export/pdf",
+            json={"scope": "all", "filename": '../my"notes_export'},
+            timeout=30,
+        )
+        self.assertEqual(pdf_res.status_code, 200, pdf_res.text)
+        disp = pdf_res.headers.get("Content-Disposition", "")
+        self.assertIn('filename="mynotes_export.pdf"', disp)
+        token = pdf_res.headers.get("X-Download-Token")
+        self.assertTrue(token)
+
+        dl = requests.get(f"{self.base_url}/api/downloads/{token}", timeout=10)
+        self.assertEqual(dl.status_code, 200)
+        self.assertEqual(dl.content, pdf_res.content)
+        self.assertIn("attachment", dl.headers.get("Content-Disposition", ""))
+
+        # Same for DOCX export
+        docx_res = requests.post(
+            f"{self.base_url}/api/sessions/{sid}/export/docx",
+            json={"scope": "all", "mode": "auto", "filename": "study_notes"},
+            timeout=30,
+        )
+        self.assertEqual(docx_res.status_code, 200, docx_res.text)
+        dtok = docx_res.headers.get("X-Download-Token")
+        self.assertTrue(dtok)
+        dl_docx = requests.get(f"{self.base_url}/api/downloads/{dtok}", timeout=10)
+        self.assertEqual(dl_docx.status_code, 200)
+        self.assertEqual(dl_docx.content, docx_res.content)
+
+        # Expired / missing download token returns 404
+        missing = requests.get(f"{self.base_url}/api/downloads/nonexistenttoken", timeout=10)
+        self.assertEqual(missing.status_code, 404)
+
+        # prepare_only=True shortcut returns lightweight JSON with direct browser download URL
+        prep = requests.post(
+            f"{self.base_url}/api/sessions/{sid}/export/pdf?prepare_only=true",
+            json={"scope": "all", "filename": "quick_shortcut.pdf"},
+            timeout=30,
+        )
+        self.assertEqual(prep.status_code, 200, prep.text)
+        pdata = prep.json()
+        self.assertEqual(pdata["filename"], "quick_shortcut.pdf")
+        self.assertTrue(pdata["download_url"].startswith("./api/downloads/"))
+        dl_prep = requests.get(f"{self.base_url}/{pdata['download_url'].lstrip('./')}", timeout=10)
+        self.assertEqual(dl_prep.status_code, 200)
+        self.assertEqual(dl_prep.content[:4], b"%PDF")
+
+    def test_apply_rotation_and_boundary_to_certain_range(self):
+        sess = requests.post(f"{self.base_url}/api/sessions", timeout=10).json()
+        sid = sess["session_id"]
+        files = [("files", (f"r_{i}.png", _png_bytes(120, 180), "image/png")) for i in range(5)]
+        up = requests.post(f"{self.base_url}/api/sessions/{sid}/upload", files=files, timeout=15)
+        self.assertEqual(up.status_code, 200)
+
+        # Rotate only pages 2-4, 5? Wait: test '2-3, 5' leaves pages 1 and 4 unrotated
+        rot_res = requests.post(
+            f"{self.base_url}/api/sessions/{sid}/transform",
+            json={"scope": "range", "page_range": "2-3, 5", "action": "rotate_cw"},
+            timeout=10,
+        )
+        self.assertEqual(rot_res.status_code, 200, rot_res.text)
+        self.assertEqual(rot_res.json()["affected_indices"], [1, 2, 4])
+        rots = [p["transform"]["rotation"] for p in rot_res.json()["session"]["pages"]]
+        self.assertEqual(rots, [0, 90, 90, 0, 90])
+
+        # Apply same boundary to certain range '1-2, 4' leaves pages 3 and 5 untouched
+        quad = [[0.15, 0.12], [0.85, 0.12], [0.85, 0.88], [0.15, 0.88]]
+        b_res = requests.post(
+            f"{self.base_url}/api/sessions/{sid}/transform",
+            json={
+                "scope": "range",
+                "page_range": "1-2, 4",
+                "action": "set_page_quad",
+                "page_quad": quad,
+                "white_border_pct": 4.0,
+            },
+            timeout=10,
+        )
+        self.assertEqual(b_res.status_code, 200, b_res.text)
+        self.assertEqual(b_res.json()["affected_indices"], [0, 1, 3])
+        quads = [p["transform"]["page_quad"] for p in b_res.json()["session"]["pages"]]
+        self.assertEqual(quads, [quad, quad, None, quad, None])
 
 
 if __name__ == "__main__":

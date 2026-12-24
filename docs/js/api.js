@@ -77,12 +77,13 @@ export const api = {
   },
 
   async uploadFilesUnlimited(sessionId, fileList, onProgress) {
-    if ((await detectBackendMode()) === "browser") {
-      return clientEngine.uploadFilesUnlimited(sessionId, fileList, onProgress);
-    }
-
     const files = Array.from(fileList || []);
     if (!files.length) return null;
+
+    if ((await detectBackendMode()) === "browser") {
+      return clientEngine.uploadFilesUnlimited(sessionId, files, onProgress);
+    }
+
     const batchSize = 10;
     let uploadedFiles = 0;
     let latestSession = null;
@@ -190,7 +191,7 @@ export const api = {
     return requestJson("./api/convert/inspect-pdf", { method: "POST", body: fd });
   },
 
-  async combinePdfs(items, filename, addBookmarks) {
+  async combinePdfs(items, filename, addBookmarks, { directBrowserDownload = true } = {}) {
     if ((await detectBackendMode()) === "browser") {
       return clientEngine.combinePdfs(items, filename, addBookmarks);
     }
@@ -203,7 +204,7 @@ export const api = {
     fd.append("ranges", JSON.stringify(ranges));
     fd.append("filename", filename || "combined.pdf");
     fd.append("add_bookmarks", addBookmarks ? "true" : "false");
-    return api.exportBlob("./api/convert/combine-pdfs", { method: "POST", body: fd });
+    return api.exportBlob("./api/convert/combine-pdfs", { method: "POST", body: fd }, { directBrowserDownload });
   },
 
   async reorderPages(sessionId, pageIds) {
@@ -306,8 +307,11 @@ export const api = {
     return api.exportBlob("./api/convert/docs-to-pdf", { method: "POST", body: fd });
   },
 
-  async exportBlob(url, options) {
-    const res = await fetch(url, options);
+  async exportBlob(url, options, { directBrowserDownload = true } = {}) {
+    const reqUrl = directBrowserDownload
+      ? `${url}${url.includes("?") ? "&" : "?"}prepare_only=true`
+      : url;
+    const res = await fetch(reqUrl, options);
     if (!res.ok) {
       let msg = `Export failed (${res.status})`;
       try {
@@ -318,21 +322,43 @@ export const api = {
       }
       throw new Error(msg);
     }
+    const ct = res.headers.get("Content-Type") || "";
+    if (ct.includes("application/json")) {
+      const meta = await res.json();
+      return {
+        blob: null,
+        filename: meta.filename || null,
+        downloadUrl: meta.download_url || null,
+      };
+    }
     const disp = res.headers.get("Content-Disposition") || "";
     const match = disp.match(/filename="([^"]+)"/);
     const filename = match ? match[1] : null;
+    const token = res.headers.get("X-Download-Token");
+    const downloadUrl = token ? `./api/downloads/${encodeURIComponent(token)}` : null;
     const blob = await res.blob();
-    return { blob, filename };
+    return { blob, filename, downloadUrl };
   },
 };
 
-export function triggerDownload(blob, filename) {
-  const url = URL.createObjectURL(blob);
+export function triggerDownload(blob, filename, downloadUrl = null) {
+  const safeName = filename || "pdfmaker_download";
+  const blobUrl = blob ? URL.createObjectURL(blob) : null;
+  const href = downloadUrl || blobUrl;
+  if (!href) throw new Error("Empty download payload.");
+
   const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
+  a.style.display = "none";
+  a.href = href;
+  a.download = safeName;
+  a.rel = "noopener";
   document.body.appendChild(a);
   a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  setTimeout(() => a.remove(), 250);
+
+  if (blobUrl) {
+    const timer = setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    if (typeof timer?.unref === "function") timer.unref();
+  }
+  return href;
 }

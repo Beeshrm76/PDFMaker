@@ -1,4 +1,4 @@
-/** Pure-JS page boundary detection, perspective desk-background removal, and white border. */
+/** Pure-JS page boundary detection (neutral-smooth paper score + hull quad + guarded ridge snap). */
 
 function otsuThreshold(values) {
   const hist = new Uint32Array(256);
@@ -35,6 +35,73 @@ function otsuThreshold(values) {
   return 0.5 * (firstBest + lastBest) + 0.5;
 }
 
+function boxBlur2D(src, w, h, rad) {
+  const tmp = new Float32Array(w * h);
+  const dst = new Float32Array(w * h);
+  const win = 2 * rad + 1;
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let sum = 0;
+    for (let k = -rad; k <= rad; k++) {
+      const cx = k < 0 ? 0 : k >= w ? w - 1 : k;
+      sum += src[row + cx];
+    }
+    tmp[row] = sum / win;
+    for (let x = 1; x < w; x++) {
+      const ax = x + rad >= w ? w - 1 : x + rad;
+      const rx = x - rad - 1 < 0 ? 0 : x - rad - 1;
+      sum += src[row + ax] - src[row + rx];
+      tmp[row + x] = sum / win;
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    let sum = 0;
+    for (let k = -rad; k <= rad; k++) {
+      const cy = k < 0 ? 0 : k >= h ? h - 1 : k;
+      sum += tmp[cy * w + x];
+    }
+    dst[x] = sum / win;
+    for (let y = 1; y < h; y++) {
+      const ay = y + rad >= h ? h - 1 : y + rad;
+      const ry = y - rad - 1 < 0 ? 0 : y - rad - 1;
+      sum += tmp[ay * w + x] - tmp[ry * w + x];
+      dst[y * w + x] = sum / win;
+    }
+  }
+  return dst;
+}
+
+function separableMaxMinFloat(src, w, h, rad, isMax) {
+  const tmp = new Float32Array(w * h);
+  const dst = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      let best = isMax ? -1e9 : 1e9;
+      const x0 = Math.max(0, x - rad);
+      const x1 = Math.min(w - 1, x + rad);
+      for (let kx = x0; kx <= x1; kx++) {
+        const val = src[row + kx];
+        if (isMax ? val > best : val < best) best = val;
+      }
+      tmp[row + x] = best;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - rad);
+    const y1 = Math.min(h - 1, y + rad);
+    for (let x = 0; x < w; x++) {
+      let best = isMax ? -1e9 : 1e9;
+      for (let ky = y0; ky <= y1; ky++) {
+        const val = tmp[ky * w + x];
+        if (isMax ? val > best : val < best) best = val;
+      }
+      dst[y * w + x] = best;
+    }
+  }
+  return dst;
+}
+
 function fillHoles(mask, w, h) {
   const n = w * h;
   const visited = new Uint8Array(n);
@@ -43,55 +110,29 @@ function fillHoles(mask, w, h) {
   let tail = 0;
 
   for (let x = 0; x < w; x++) {
-    if (!mask[x]) {
-      visited[x] = 1;
-      queue[tail++] = x;
-    }
+    if (!mask[x]) { visited[x] = 1; queue[tail++] = x; }
     const bot = (h - 1) * w + x;
-    if (!mask[bot] && !visited[bot]) {
-      visited[bot] = 1;
-      queue[tail++] = bot;
-    }
+    if (!mask[bot] && !visited[bot]) { visited[bot] = 1; queue[tail++] = bot; }
   }
   for (let y = 0; y < h; y++) {
     const left = y * w;
-    if (!mask[left] && !visited[left]) {
-      visited[left] = 1;
-      queue[tail++] = left;
-    }
+    if (!mask[left] && !visited[left]) { visited[left] = 1; queue[tail++] = left; }
     const right = y * w + (w - 1);
-    if (!mask[right] && !visited[right]) {
-      visited[right] = 1;
-      queue[tail++] = right;
-    }
+    if (!mask[right] && !visited[right]) { visited[right] = 1; queue[tail++] = right; }
   }
 
   while (head < tail) {
     const idx = queue[head++];
     const x = idx % w;
     const y = (idx / w) | 0;
-    if (x > 0 && !mask[idx - 1] && !visited[idx - 1]) {
-      visited[idx - 1] = 1;
-      queue[tail++] = idx - 1;
-    }
-    if (x + 1 < w && !mask[idx + 1] && !visited[idx + 1]) {
-      visited[idx + 1] = 1;
-      queue[tail++] = idx + 1;
-    }
-    if (y > 0 && !mask[idx - w] && !visited[idx - w]) {
-      visited[idx - w] = 1;
-      queue[tail++] = idx - w;
-    }
-    if (y + 1 < h && !mask[idx + w] && !visited[idx + w]) {
-      visited[idx + w] = 1;
-      queue[tail++] = idx + w;
-    }
+    if (x > 0 && !mask[idx - 1] && !visited[idx - 1]) { visited[idx - 1] = 1; queue[tail++] = idx - 1; }
+    if (x + 1 < w && !mask[idx + 1] && !visited[idx + 1]) { visited[idx + 1] = 1; queue[tail++] = idx + 1; }
+    if (y > 0 && !mask[idx - w] && !visited[idx - w]) { visited[idx - w] = 1; queue[tail++] = idx - w; }
+    if (y + 1 < h && !mask[idx + w] && !visited[idx + w]) { visited[idx + w] = 1; queue[tail++] = idx + w; }
   }
 
   const out = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    out[i] = mask[i] || !visited[i] ? 1 : 0;
-  }
+  for (let i = 0; i < n; i++) out[i] = mask[i] || !visited[i] ? 1 : 0;
   return out;
 }
 
@@ -120,71 +161,99 @@ function morphStep(mask, w, h, isDilate) {
   return out;
 }
 
-function fitTrimmedLine(xs, ys) {
-  if (xs.length < 6) return null;
-  let minX = xs[0], maxX = xs[0];
-  for (let i = 1; i < xs.length; i++) {
-    if (xs[i] < minX) minX = xs[i];
-    if (xs[i] > maxX) maxX = xs[i];
-  }
-  if (maxX - minX < 4) {
-    const sorted = [...ys].sort((a, b) => a - b);
-    return [0, sorted[(sorted.length / 2) | 0]];
-  }
-  const ols = (ax, ay) => {
-    const m = ax.length;
-    let sx = 0, sy = 0, sxx = 0, sxy = 0;
-    for (let i = 0; i < m; i++) {
-      sx += ax[i];
-      sy += ay[i];
-      sxx += ax[i] * ax[i];
-      sxy += ax[i] * ay[i];
+function convexHull(pts) {
+  if (pts.length <= 3) return pts.map((p) => [p[0], p[1]]);
+  const sorted = [...pts].sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower = [];
+  for (const p of sorted) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop();
     }
-    const denom = m * sxx - sx * sx;
-    if (Math.abs(denom) < 1e-6) return [0, sy / m];
-    const a = (m * sxy - sx * sy) / denom;
-    const b = (sy - a * sx) / m;
-    return [a, b];
-  };
+    lower.push(p);
+  }
+  const upper = [];
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const p = sorted[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
 
-  let [a, b] = ols(xs, ys);
-  const resids = xs.map((x, i) => Math.abs(ys[i] - (a * x + b)));
-  const sortedR = [...resids].sort((p, q) => p - q);
-  const cutoff = Math.max(1.5, sortedR[Math.floor(sortedR.length * 0.75)]);
-  const fx = [];
-  const fy = [];
-  for (let i = 0; i < xs.length; i++) {
-    if (resids[i] <= cutoff) {
-      fx.push(xs[i]);
-      fy.push(ys[i]);
+function simplifyHullToQuad(hull) {
+  const pts = hull.map((p) => [p[0], p[1]]);
+  while (pts.length > 4) {
+    const n = pts.length;
+    let minArea = 1e18;
+    let dropIdx = 0;
+    for (let i = 0; i < n; i++) {
+      const p0 = pts[(i - 1 + n) % n];
+      const p1 = pts[i];
+      const p2 = pts[(i + 1) % n];
+      const area = Math.abs(
+        (p0[0] * (p1[1] - p2[1]) + p1[0] * (p2[1] - p0[1]) + p2[0] * (p0[1] - p1[1])) * 0.5
+      );
+      if (area < minArea) {
+        minArea = area;
+        dropIdx = i;
+      }
     }
+    pts.splice(dropIdx, 1);
   }
-  if (fx.length >= 4) {
-    [a, b] = ols(fx, fy);
+  return pts;
+}
+
+function fitLine2dTrimmed(pts) {
+  if (pts.length < 5) return null;
+  const pca = (arr) => {
+    let mx = 0, my = 0;
+    for (const [x, y] of arr) { mx += x; my += y; }
+    mx /= arr.length; my /= arr.length;
+    let sxx = 0, sxy = 0, syy = 0;
+    for (const [x, y] of arr) {
+      const dx = x - mx, dy = y - my;
+      sxx += dx * dx; sxy += dx * dy; syy += dy * dy;
+    }
+    const theta = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+    return [[mx, my], [Math.cos(theta), Math.sin(theta)]];
+  };
+  let [mean, dir] = pca(pts);
+  const nx = -dir[1], ny = dir[0];
+  const dists = pts.map(([x, y]) => Math.abs((x - mean[0]) * nx + (y - mean[1]) * ny));
+  const sorted = [...dists].sort((a, b) => a - b);
+  const cutoff = Math.max(1.2, sorted[Math.floor(sorted.length * 0.68)]);
+  const inliers = pts.filter((_, i) => dists[i] <= cutoff);
+  if (inliers.length >= 4) [mean, dir] = pca(inliers);
+  return [mean, dir];
+}
+
+function isConvexQuad(pts) {
+  if (pts.length !== 4) return false;
+  const signs = [];
+  for (let i = 0; i < 4; i++) {
+    const [x0, y0] = pts[i];
+    const [x1, y1] = pts[(i + 1) % 4];
+    const [x2, y2] = pts[(i + 2) % 4];
+    signs.push((x1 - x0) * (y2 - y1) - (y1 - y0) * (x2 - x1));
   }
-  return [a, b];
+  return signs.every((s) => s > 1e-6) || signs.every((s) => s < -1e-6);
 }
 
 function orderQuadTlTrBrBl(pts) {
   let cx = 0, cy = 0;
-  for (const [x, y] of pts) {
-    cx += x;
-    cy += y;
-  }
-  cx /= 4;
-  cy /= 4;
+  for (const [x, y] of pts) { cx += x; cy += y; }
+  cx /= 4; cy /= 4;
   const cw = [...pts].sort(
     (a, b) => Math.atan2(a[1] - cy, a[0] - cx) - Math.atan2(b[1] - cy, b[0] - cx)
   );
-  let tlIdx = 0;
-  let minSum = 1e9;
-  for (let i = 0; i < 4; i++) {
-    const s = cw[i][0] + cw[i][1];
-    if (s < minSum) {
-      minSum = s;
-      tlIdx = i;
-    }
-  }
+  // Topmost 2 vertices -> whichever has smaller x is TL
+  const byY = [0, 1, 2, 3].sort((i, j) => cw[i][1] - cw[j][1]);
+  const tlIdx = cw[byY[0]][0] <= cw[byY[1]][0] ? byY[0] : byY[1];
   return [cw[tlIdx], cw[(tlIdx + 1) % 4], cw[(tlIdx + 2) % 4], cw[(tlIdx + 3) % 4]];
 }
 
@@ -199,8 +268,7 @@ function polyArea(pts) {
 }
 
 export function detectPageBoundaryImageData(imgData) {
-  const w = imgData.width;
-  const h = imgData.height;
+  const w = imgData.width, h = imgData.height;
   const fullQuad = [[0, 0], [1, 0], [1, 1], [0, 1]];
   if (Math.min(w, h) < 40) return { quad: fullQuad, detected: false, confidence: 0 };
 
@@ -210,191 +278,232 @@ export function detectPageBoundaryImageData(imgData) {
   const sn = sw * sh;
   const src = imgData.data;
 
-  const score = new Float32Array(sn);
+  const lum = new Float32Array(sn);
+  const chroma = new Float32Array(sn);
+  const sat = new Float32Array(sn);
   for (let sy = 0; sy < sh; sy++) {
     const iy = Math.min(h - 1, Math.floor((sy * h) / sh));
     for (let sx = 0; sx < sw; sx++) {
       const ix = Math.min(w - 1, Math.floor((sx * w) / sw));
       const p = (iy * w + ix) * 4;
       const r = src[p], g = src[p + 1], b = src[p + 2];
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const mx = Math.max(r, g, b);
-      const mn = Math.min(r, g, b);
-      const sat = (mx - mn) / Math.max(mx, 1.0);
-      score[sy * sw + sx] = Math.max(0, Math.min(255, lum - 0.52 * sat * 255.0));
+      const idx = sy * sw + sx;
+      lum[idx] = 0.299 * r + 0.587 * g + 0.114 * b;
+      const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+      chroma[idx] = mx - mn;
+      sat[idx] = (mx - mn) / Math.max(mx, 1.0);
     }
   }
 
-  // Border vs center check
-  const rw = Math.max(2, Math.floor(sw * 0.04));
-  const rh = Math.max(2, Math.floor(sh * 0.04));
+  // Closing on luminance erases dark pen/ruled lines inside sheet
+  const dilL = separableMaxMinFloat(lum, sw, sh, 3, true);
+  const closedL = separableMaxMinFloat(dilL, sw, sh, 3, false);
+  const chromaAvg = boxBlur2D(chroma, sw, sh, 4);
+  const satAvg = boxBlur2D(sat, sw, sh, 4);
+
+  const lm = boxBlur2D(closedL, sw, sh, 7);
+  const sq = new Float32Array(sn);
+  for (let i = 0; i < sn; i++) sq[i] = closedL[i] * closedL[i];
+  const lsq = boxBlur2D(sq, sw, sh, 7);
+
+  const scoreNeutral = new Float32Array(sn);
+  const scoreBright = new Float32Array(sn);
   let bSum = 0, bCnt = 0, cSum = 0, cCnt = 0;
+  const rw = Math.max(2, (sw * 0.03) | 0);
+  const rh = Math.max(2, (sh * 0.03) | 0);
+
   for (let y = 0; y < sh; y++) {
     for (let x = 0; x < sw; x++) {
-      const s = score[y * sw + x];
+      const i = y * sw + x;
+      const lstd = Math.sqrt(Math.max(0, lsq[i] - lm[i] * lm[i]));
+      const snVal = closedL[i] - 3.2 * chromaAvg[i] - 240.0 * satAvg[i] - 2.0 * lstd;
+      scoreNeutral[i] = snVal < 0 ? 0 : snVal > 255 ? 255 : snVal;
+      const sbVal = closedL[i] - 0.52 * satAvg[i] * 255.0;
+      scoreBright[i] = sbVal < 0 ? 0 : sbVal > 255 ? 255 : sbVal;
+
       if (y < rh || y >= sh - rh || x < rw || x >= sw - rw) {
-        bSum += s;
-        bCnt++;
+        bSum += scoreNeutral[i]; bCnt++;
       } else if (x >= sw >> 2 && x < (3 * sw) >> 2 && y >= sh >> 2 && y < (3 * sh) >> 2) {
-        cSum += s;
-        cCnt++;
+        cSum += scoreNeutral[i]; cCnt++;
       }
     }
   }
-  const borderMean = bSum / Math.max(1, bCnt);
-  const centerMean = cSum / Math.max(1, cCnt);
 
-  const thresh = otsuThreshold(score);
-  let fgSum = 0, fgCnt = 0, bgSum = 0, bgCnt = 0;
-  let mask = new Uint8Array(sn);
-  for (let i = 0; i < sn; i++) {
-    if (score[i] >= thresh) {
-      mask[i] = 1;
-      fgSum += score[i];
-      fgCnt++;
-    } else {
-      bgSum += score[i];
-      bgCnt++;
-    }
+  if (bSum / Math.max(1, bCnt) > 212.0 && cSum / Math.max(1, cCnt) > 212.0) {
+    return { quad: fullQuad, detected: false, confidence: 0.1 };
   }
-  if (!fgCnt || !bgCnt) return { quad: fullQuad, detected: false, confidence: 0 };
-  const sep = fgSum / fgCnt - bgSum / bgCnt;
-  if (sep < 18.0 || (borderMean > 215.0 && centerMean > 215.0)) {
+
+  const evalSignal = (arrVals) => {
+    const t = otsuThreshold(arrVals);
+    let fgS = 0, fgC = 0, bgS = 0, bgC = 0;
+    const m = new Uint8Array(sn);
+    for (let i = 0; i < sn; i++) {
+      if (arrVals[i] >= t) { m[i] = 1; fgS += arrVals[i]; fgC++; }
+      else { bgS += arrVals[i]; bgC++; }
+    }
+    return { mask: m, sep: fgC && bgC ? fgS / fgC - bgS / bgC : 0, thresh: t };
+  };
+
+  const resN = evalSignal(scoreNeutral);
+  const resB = evalSignal(scoreBright);
+  let mask, sep, thresh, sigUsed;
+  if (resN.sep >= 14.0) {
+    mask = resN.mask; sep = resN.sep; thresh = resN.thresh; sigUsed = scoreNeutral;
+  } else if (resB.sep >= 14.0) {
+    mask = resB.mask; sep = resB.sep; thresh = resB.thresh; sigUsed = scoreBright;
+  } else {
     return { quad: fullQuad, detected: false, confidence: 0.1 };
   }
 
   mask = fillHoles(mask, sw, sh);
-  for (let k = 0; k < 3; k++) mask = morphStep(mask, sw, sh, true);
   for (let k = 0; k < 3; k++) mask = morphStep(mask, sw, sh, false);
-  mask = fillHoles(mask, sw, sh);
-  for (let k = 0; k < 2; k++) mask = morphStep(mask, sw, sh, false);
-  for (let k = 0; k < 2; k++) mask = morphStep(mask, sw, sh, true);
+  for (let k = 0; k < 3; k++) mask = morphStep(mask, sw, sh, true);
 
-  // Largest connected component
   const labels = new Int32Array(sn);
   const queue = new Int32Array(sn);
-  let bestLabel = 0;
-  let bestArea = 0;
-  let curLabel = 0;
+  let bestLabel = 0, bestArea = 0, curLabel = 0;
   for (let i = 0; i < sn; i++) {
     if (!mask[i] || labels[i]) continue;
     curLabel++;
     let head = 0, tail = 0, area = 0;
-    queue[tail++] = i;
-    labels[i] = curLabel;
+    queue[tail++] = i; labels[i] = curLabel;
     while (head < tail) {
-      const idx = queue[head++];
-      area++;
+      const idx = queue[head++]; area++;
       const x = idx % sw, y = (idx / sw) | 0;
       if (x > 0 && mask[idx - 1] && !labels[idx - 1]) { labels[idx - 1] = curLabel; queue[tail++] = idx - 1; }
       if (x + 1 < sw && mask[idx + 1] && !labels[idx + 1]) { labels[idx + 1] = curLabel; queue[tail++] = idx + 1; }
       if (y > 0 && mask[idx - sw] && !labels[idx - sw]) { labels[idx - sw] = curLabel; queue[tail++] = idx - sw; }
       if (y + 1 < sh && mask[idx + sw] && !labels[idx + sw]) { labels[idx + sw] = curLabel; queue[tail++] = idx + sw; }
     }
-    if (area > bestArea) {
-      bestArea = area;
-      bestLabel = curLabel;
-    }
+    if (area > bestArea) { bestArea = area; bestLabel = curLabel; }
   }
 
   const ratio = bestArea / sn;
-  if (ratio < 0.07 || ratio > 0.965) {
+  if (ratio < 0.05 || ratio > 0.985) {
     return { quad: fullQuad, detected: false, confidence: 0.15 };
   }
 
-  const comp = new Uint8Array(sn);
+  let comp = new Uint8Array(sn);
   for (let i = 0; i < sn; i++) if (labels[i] === bestLabel) comp[i] = 1;
+  for (let k = 0; k < 3; k++) comp = morphStep(comp, sw, sh, true);
+  for (let i = 0; i < sn; i++) if (sigUsed[i] < thresh) comp[i] = 0;
+  comp = fillHoles(comp, sw, sh);
+
   const eroded = morphStep(comp, sw, sh, false);
-  const bxs = [];
-  const bys = [];
+  const bPts = [];
   for (let y = 0; y < sh; y++) {
     for (let x = 0; x < sw; x++) {
       const idx = y * sw + x;
-      if (comp[idx] && !eroded[idx]) {
-        bxs.push(x);
-        bys.push(y);
+      if (comp[idx] && !eroded[idx]) bPts.push([x, y]);
+    }
+  }
+  if (bPts.length < 24) return { quad: fullQuad, detected: false, confidence: 0.1 };
+
+  const hull = convexHull(bPts);
+  const quadRaw = simplifyHullToQuad(hull);
+  if (quadRaw.length !== 4) return { quad: fullQuad, detected: false, confidence: 0.1 };
+
+  const quadNorm = orderQuadTlTrBrBl(quadRaw.map(([x, y]) => [x / sw, y / sh]));
+  const quadPx = quadNorm.map(([x, y]) => [x * sw, y * sh]);
+
+  const gradMag = new Float32Array(sn);
+  for (let y = 1; y < sh - 1; y++) {
+    for (let x = 1; x < sw - 1; x++) {
+      const idx = y * sw + x;
+      const gx = sigUsed[idx + 1] - sigUsed[idx - 1];
+      const gy = sigUsed[idx + sw] - sigUsed[idx - sw];
+      gradMag[idx] = Math.hypot(gx, gy) * 0.5;
+    }
+  }
+
+  const lines = [];
+  let validLines = true;
+  for (let i = 0; i < 4; i++) {
+    const p0 = quadPx[i], p1 = quadPx[(i + 1) % 4];
+    const vx = p1[0] - p0[0], vy = p1[1] - p0[1];
+    const segLen = Math.hypot(vx, vy);
+    if (segLen < 16) { validLines = false; break; }
+    const tx = vx / segLen, ty = vy / segLen;
+    const nx = -ty, ny = tx;
+    const band = Math.max(4, Math.min(12, segLen * 0.045));
+    const edgePts = [];
+
+    for (const [bx, by] of bPts) {
+      const rx = bx - p0[0], ry = by - p0[1];
+      const pt = rx * tx + ry * ty;
+      const pn = rx * nx + ry * ny;
+      if (pt >= segLen * 0.12 && pt <= segLen * 0.88 && Math.abs(pn) <= band) {
+        edgePts.push([bx, by]);
       }
     }
-  }
-  if (bxs.length < 24) return { quad: fullQuad, detected: false, confidence: 0.1 };
 
-  let bestTheta = 0;
-  let minRectArea = 1e18;
-  let bestBounds = null;
-  for (let deg = -45; deg < 45; deg++) {
-    const th = (deg * Math.PI) / 180;
-    const c = Math.cos(th), s = Math.sin(th);
-    let u0 = 1e9, u1 = -1e9, v0 = 1e9, v1 = -1e9;
-    for (let i = 0; i < bxs.length; i++) {
-      const u = c * bxs[i] + s * bys[i];
-      const v = -s * bxs[i] + c * bys[i];
-      if (u < u0) u0 = u;
-      if (u > u1) u1 = u;
-      if (v < v0) v0 = v;
-      if (v > v1) v1 = v;
+    const half = Math.max(4, Math.min(14, Math.round(segLen * 0.045)));
+    for (let k = 0; k < 32; k++) {
+      const frac = 0.12 + (0.76 * k) / 31;
+      const bx = p0[0] + vx * frac, by = p0[1] + vy * frac;
+      let bestG = 4.0, bestPt = null;
+      for (let off = -half; off <= half; off++) {
+        const cx = bx + off * nx, cy = by + off * ny;
+        const xi = Math.round(cx), yi = Math.round(cy);
+        if (xi < 1 || xi >= sw - 1 || yi < 1 || yi >= sh - 1) continue;
+        const g = gradMag[yi * sw + xi];
+        if (g > bestG) { bestG = g; bestPt = [cx, cy]; }
+      }
+      if (bestPt) edgePts.push(bestPt);
     }
-    const area = (u1 - u0) * (v1 - v0);
-    if (area < minRectArea) {
-      minRectArea = area;
-      bestTheta = th;
-      bestBounds = [u0, u1, v0, v1];
-    }
+
+    const ln = fitLine2dTrimmed(edgePts);
+    if (!ln) { validLines = false; break; }
+    lines.push(ln);
   }
 
-  const [u0, u1, v0, v1] = bestBounds;
-  const uw = Math.max(1, u1 - u0), vh = Math.max(1, v1 - v0);
-  const c = Math.cos(bestTheta), s = Math.sin(bestTheta);
-
-  const topU = [], topV = [], botU = [], botV = [];
-  const leftV = [], leftU = [], rightV = [], rightU = [];
-
-  for (let i = 0; i < bxs.length; i++) {
-    const u = c * bxs[i] + s * bys[i];
-    const v = -s * bxs[i] + c * bys[i];
-    const un = (u - u0) / uw;
-    const vn = (v - v0) / vh;
-    if (vn <= 0.14 && un >= 0.10 && un <= 0.90) { topU.push(u); topV.push(v); }
-    if (vn >= 0.86 && un >= 0.10 && un <= 0.90) { botU.push(u); botV.push(v); }
-    if (un <= 0.14 && vn >= 0.10 && vn <= 0.90) { leftV.push(v); leftU.push(u); }
-    if (un >= 0.86 && vn >= 0.10 && vn <= 0.90) { rightV.push(v); rightU.push(u); }
-  }
-
-  const tLine = fitTrimmedLine(topU, topV);
-  const bLine = fitTrimmedLine(botU, botV);
-  const lLine = fitTrimmedLine(leftV, leftU);
-  const rLine = fitTrimmedLine(rightV, rightU);
-
-  let quadUv = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
-  if (tLine && bLine && lLine && rLine) {
-    const intersect = ([a, b], [c2, d]) => {
-      const denom = 1 - a * c2;
-      if (Math.abs(denom) < 1e-4) return null;
-      const uu = (c2 * b + d) / denom;
-      return [uu, a * uu + b];
+  let finalPx = quadPx;
+  const maxShift = Math.max(sw, sh) * 0.14;
+  if (validLines) {
+    const intersect = ([p1, d1], [p2, d2]) => {
+      const det = d1[0] * (-d2[1]) - d1[1] * (-d2[0]);
+      if (Math.abs(det) < 0.08) return null;
+      const dx = p2[0] - p1[0], dy = p2[1] - p1[1];
+      const t = (dx * (-d2[1]) - dy * (-d2[0])) / det;
+      return [p1[0] + t * d1[0], p1[1] + t * d1[1]];
     };
-    const tl = intersect(tLine, lLine);
-    const tr = intersect(tLine, rLine);
-    const br = intersect(bLine, rLine);
-    const bl = intersect(bLine, lLine);
-    if (tl && tr && br && bl) quadUv = [tl, tr, br, bl];
+    const cands = [];
+    let ok = true;
+    for (let i = 0; i < 4; i++) {
+      const pt = intersect(lines[(i + 3) % 4], lines[i]);
+      if (
+        !pt ||
+        !Number.isFinite(pt[0]) ||
+        !Number.isFinite(pt[1]) ||
+        Math.hypot(pt[0] - quadPx[i][0], pt[1] - quadPx[i][1]) > maxShift
+      ) {
+        ok = false;
+        break;
+      }
+      cands.push(pt);
+    }
+    if (ok) finalPx = cands;
   }
 
-  const toNorm = (uvList) =>
-    uvList.map(([uu, vv]) => {
-      const x = (c * uu - s * vv) / sw;
-      const y = (s * uu + c * vv) / sh;
-      return [Math.min(1, Math.max(0, x)), Math.min(1, Math.max(0, y))];
-    });
-
-  let ordered = orderQuadTlTrBrBl(toNorm(quadUv));
-  if (polyArea(ordered) < 0.06) {
-    ordered = orderQuadTlTrBrBl(toNorm([[u0, v0], [u1, v0], [u1, v1], [u0, v1]]));
+  let ordered = orderQuadTlTrBrBl(
+    finalPx.map(([x, y]) => [Math.min(1, Math.max(0, x / sw)), Math.min(1, Math.max(0, y / sh))])
+  );
+  const hullArea = polyArea(quadNorm);
+  const refArea = polyArea(ordered);
+  if (!isConvexQuad(ordered) || refArea < 0.05 || refArea < hullArea * 0.72 || refArea > hullArea * 1.30) {
+    ordered = quadNorm;
   }
 
+  let fgS = 0, fgC = 0, bgS = 0, bgC = 0;
+  for (let i = 0; i < sn; i++) {
+    if (comp[i]) { fgS += sigUsed[i]; fgC++; }
+    else { bgS += sigUsed[i]; bgC++; }
+  }
+  const diff = fgC && bgC ? Math.abs(fgS / fgC - bgS / bgC) : 0;
   return {
     quad: ordered,
     detected: true,
-    confidence: Math.min(1.0, Math.round((sep / 70.0) * 1000) / 1000),
+    confidence: Math.min(1.0, Math.max(0.35, Math.round((diff / 55.0) * 1000) / 1000)),
   };
 }
 
@@ -406,9 +515,7 @@ function solveLinear8(A, b) {
     for (let r = col + 1; r < n; r++) {
       if (Math.abs(M[r][col]) > Math.abs(M[pivot][col])) pivot = r;
     }
-    const tmp = M[col];
-    M[col] = M[pivot];
-    M[pivot] = tmp;
+    const tmp = M[col]; M[col] = M[pivot]; M[pivot] = tmp;
     if (Math.abs(M[col][col]) < 1e-10) return null;
     const div = M[col][col];
     for (let j = col; j <= n; j++) M[col][j] /= div;

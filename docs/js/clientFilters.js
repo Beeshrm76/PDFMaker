@@ -11,6 +11,16 @@ export const PRESET_DEFAULTS = {
     remove_lines: false,
     preserve_color: true,
   },
+  omnifix: {
+    preset: "omnifix",
+    noise_suppression: 84,
+    contrast: 78,
+    ink_darkness: 82,
+    white_balance: 94,
+    sharpness: 52,
+    remove_lines: false,
+    preserve_color: true,
+  },
   handwritten_clean: {
     preset: "handwritten_clean",
     noise_suppression: 65,
@@ -139,14 +149,14 @@ function maxFilter2D(src, w, h, radius) {
   return dst;
 }
 
-function estimateLocalBackgroundChannel(ch, w, h) {
+function estimateLocalBackgroundChannel(ch, w, h, targetDim = 260, winDiv = 28) {
   const minDim = Math.min(w, h);
   if (minDim < 16) {
     const out = new Float32Array(w * h);
     out.fill(255.0);
     return out;
   }
-  const scale = Math.max(1, Math.floor(minDim / 260));
+  const scale = Math.max(1, Math.floor(minDim / targetDim));
   const sw = Math.max(8, Math.floor(w / scale));
   const sh = Math.max(8, Math.floor(h / scale));
 
@@ -159,7 +169,7 @@ function estimateLocalBackgroundChannel(ch, w, h) {
     }
   }
 
-  const rad = Math.max(4, Math.floor(Math.min(sw, sh) / 28));
+  const rad = Math.max(3, Math.floor(Math.min(sw, sh) / winDiv));
   const dilated = maxFilter2D(small, sw, sh, rad);
   const bgSmall = boxBlur2D(boxBlur2D(dilated, sw, sh, rad), sw, sh, Math.max(2, rad >> 1));
 
@@ -251,7 +261,7 @@ function suppressRuledLines(darkness, w, h) {
   return out;
 }
 
-function filterNoiseComponents(darkness, w, h, noiseSuppression, preset) {
+function filterNoiseComponents(darkness, w, h, noiseSuppression, preset, tightDarkness = null) {
   const n = w * h;
   if (noiseSuppression <= 0) {
     const all = new Uint8Array(n);
@@ -268,7 +278,11 @@ function filterNoiseComponents(darkness, w, h, noiseSuppression, preset) {
 
   const ns = noiseSuppression / 100.0;
   let softFloor, coreFloor, sauvolaK;
-  if (preset === "bleed_through_killer") {
+  if (preset === "omnifix") {
+    softFloor = 0.05 + 0.12 * ns;
+    coreFloor = 0.16 + 0.20 * ns;
+    sauvolaK = 0.20 + 0.22 * ns;
+  } else if (preset === "bleed_through_killer") {
     softFloor = 0.06 + 0.14 * ns;
     coreFloor = 0.18 + 0.24 * ns;
     sauvolaK = 0.22 + 0.24 * ns;
@@ -294,18 +308,30 @@ function filterNoiseComponents(darkness, w, h, noiseSuppression, preset) {
     const stdTerm = 1.0 - Math.min(1.0, std / 0.28);
     const aSoft = Math.max(softFloor, localMean[i] + sauvolaK * 0.45 * stdTerm);
     const aCore = Math.max(coreFloor, localMean[i] + sauvolaK * 0.85 * stdTerm);
-    if (darkness[i] >= aSoft) maskSoft[i] = 1;
-    if (darkness[i] >= aCore) maskCore[i] = 1;
+    if (preset === "omnifix" && tightDarkness) {
+      const td = tightDarkness[i];
+      const sig = 0.65 * td + 0.35 * darkness[i];
+      if (darkness[i] >= aSoft && td >= softFloor * 0.55 && sig >= softFloor * 0.85) maskSoft[i] = 1;
+      if (darkness[i] >= aCore && td >= coreFloor * 0.55 && sig >= coreFloor * 0.82) maskCore[i] = 1;
+    } else {
+      if (darkness[i] >= aSoft) maskSoft[i] = 1;
+      if (darkness[i] >= aCore) maskCore[i] = 1;
+    }
   }
 
   // BFS connected components for dual-threshold hysteresis + speckle pruning
   const labels = new Int32Array(n);
   const queue = new Int32Array(n);
   const minSpeckleArea = Math.max(2, Math.floor((minDim / 900.0) ** 2 * (3 + 12 * ns)));
+  const minLetterArea = Math.max(minSpeckleArea * 2, Math.floor((minDim / 650.0) ** 2 * 10));
   const highDotDark = Math.min(0.85, coreFloor + 0.22);
 
   let labelId = 0;
   const keepLabel = [false];
+  const compCore = [false];
+  const compArea = [0];
+  const compPeak = [0];
+  let hasMajor = false;
 
   for (let i = 0; i < n; i++) {
     if (!maskSoft[i] || labels[i] !== 0) continue;
@@ -341,7 +367,48 @@ function filterNoiseComponents(darkness, w, h, noiseSuppression, preset) {
       }
     }
 
+    compCore[labelId] = hasCore;
+    compArea[labelId] = area;
+    compPeak[labelId] = peak;
+    if (hasCore && area >= minLetterArea) hasMajor = true;
     keepLabel[labelId] = hasCore && (area >= minSpeckleArea || peak >= highDotDark);
+  }
+
+  if (preset === "omnifix" && hasMajor) {
+    const step = Math.max(1, Math.floor(minDim / 420));
+    const cw = Math.ceil(w / step);
+    const ch = Math.ceil(h / step);
+    const coarse = new Float32Array(cw * ch);
+    for (let y = 0; y < h; y++) {
+      const cy = Math.floor(y / step);
+      for (let x = 0; x < w; x++) {
+        const lbl = labels[y * w + x];
+        if (lbl > 0 && compCore[lbl] && compArea[lbl] >= minLetterArea) {
+          coarse[cy * cw + Math.floor(x / step)] = 1;
+        }
+      }
+    }
+    const rDot = Math.max(2, Math.floor(Math.min(cw, ch) / 44));
+    const coarseDil = maxFilter2D(coarse, cw, ch, rDot);
+    const hasNear = new Uint8Array(labelId + 1);
+    for (let y = 0; y < h; y++) {
+      const cy = Math.min(ch - 1, Math.floor(y / step));
+      for (let x = 0; x < w; x++) {
+        const lbl = labels[y * w + x];
+        if (lbl > 0 && !hasNear[lbl] && coarseDil[cy * cw + Math.min(cw - 1, Math.floor(x / step))] > 0) {
+          hasNear[lbl] = 1;
+        }
+      }
+    }
+    for (let lbl = 1; lbl <= labelId; lbl++) {
+      const isMajor = compCore[lbl] && compArea[lbl] >= minLetterArea;
+      const isDot =
+        compCore[lbl] &&
+        compArea[lbl] >= minSpeckleArea &&
+        compPeak[lbl] >= highDotDark &&
+        hasNear[lbl] === 1;
+      keepLabel[lbl] = isMajor || isDot;
+    }
   }
 
   const kept = new Uint8Array(n);
@@ -416,6 +483,20 @@ export function enhanceImageData(imgData, settings) {
     darkness[i] = 1.0 - normLum;
   }
 
+  let tightDarkness = null;
+  if (settings.preset === "omnifix") {
+    const tightBg = estimateLocalBackgroundChannel(lum, w, h, 420, 76);
+    tightDarkness = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const te = Math.max(24.0, wb * tightBg[i] + (1.0 - wb) * Math.max(tightBg[i], 235.0));
+      const td = 1.0 - Math.min(1.0, Math.max(0.0, lum[i] / te));
+      tightDarkness[i] = td;
+      const blend = 0.35 * darkness[i] + 0.65 * td;
+      const mn = Math.min(darkness[i], td);
+      darkness[i] = Math.max(blend, mn);
+    }
+  }
+
   if (settings.remove_lines) {
     darkness = suppressRuledLines(darkness, w, h);
   }
@@ -425,15 +506,22 @@ export function enhanceImageData(imgData, settings) {
     w,
     h,
     settings.noise_suppression ?? 65,
-    settings.preset
+    settings.preset,
+    tightDarkness
   );
 
   const ns = (settings.noise_suppression ?? 65) / 100.0;
   const paperCut = 0.02 + 0.10 * ns;
   const cFactor = 0.8 + ((settings.contrast ?? 55) / 100.0) * 1.85;
   const inkBoost = 0.75 + ((settings.ink_darkness ?? 60) / 100.0) * 1.15;
-  const isBwHigh = settings.preset === "handwritten_bw" || settings.preset === "bleed_through_killer";
-  const gamma = settings.preset === "bleed_through_killer" ? 1.35 : 1.2;
+  const isBwHigh =
+    settings.preset === "handwritten_bw" ||
+    settings.preset === "bleed_through_killer" ||
+    settings.preset === "omnifix";
+  const gamma =
+    settings.preset === "bleed_through_killer" ? 1.35 : settings.preset === "omnifix" ? 1.28 : 1.2;
+  const curveGain = settings.preset === "omnifix" ? 1.18 : 1.12;
+  const curveFloor = settings.preset === "omnifix" ? 0.03 : 0.04;
 
   const alpha = new Float32Array(n);
   for (let i = 0; i < n; i++) {
@@ -443,8 +531,8 @@ export function enhanceImageData(imgData, settings) {
     }
     const cleanD = Math.max(0.0, darkness[i] - paperCut * 0.45);
     let a = Math.min(1.0, Math.max(0.0, cleanD * cFactor * inkBoost));
-    if (isBwHigh && a > 0.04) {
-      a = Math.min(1.0, Math.pow(a, 1.0 / gamma) * 1.12);
+    if (isBwHigh && a > curveFloor) {
+      a = Math.min(1.0, Math.pow(a, 1.0 / gamma) * curveGain);
     } else if (isBwHigh) {
       a = 0;
     }
@@ -453,7 +541,9 @@ export function enhanceImageData(imgData, settings) {
 
   const useColor =
     settings.preserve_color !== false &&
-    (settings.preset === "handwritten_clean" || settings.preset === "magic_boost");
+    (settings.preset === "omnifix" ||
+      settings.preset === "handwritten_clean" ||
+      settings.preset === "magic_boost");
 
   const outFloat = new Float32Array(n * 3);
   if (useColor) {

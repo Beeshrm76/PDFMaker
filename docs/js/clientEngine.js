@@ -249,7 +249,7 @@ class ClientEngine {
   constructor() {
     this.sessions = new Map();
     this.assets = new Map(); // assetId -> { kind: 'image'|'pdf', bitmap?, bytes?, pdfDocPromise? }
-    this.objectUrls = [];
+    this.previewCache = new Map(); // cacheKey -> objectUrl
   }
 
   createSession() {
@@ -286,7 +286,7 @@ class ClientEngine {
       const name = file.name || "untitled";
       const ext = name.includes(".") ? "." + name.split(".").pop().toLowerCase() : "";
 
-      if ([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"].includes(ext)) {
+      if ([".png", ".jpg", ".jpeg", ".jfif", ".webp", ".bmp", ".gif", ".tif", ".tiff"].includes(ext)) {
         const bitmap = await createImageBitmap(file);
         const assetId = uid("img_");
         this.assets.set(assetId, { kind: "image", bitmap });
@@ -539,15 +539,35 @@ class ClientEngine {
   }
 
   async resolvePreviewSrc(sessionId, pageId, variant = "editor", includeAnnotations = false) {
+    const s = this._requireSession(sessionId);
+    const page = s.pages.find((p) => p.id === pageId);
+    if (!page) throw new Error("Page not found.");
+    const sig = JSON.stringify({
+      v: variant,
+      ia: includeAnnotations,
+      t: page.transform,
+      f: page.filter,
+      a: page.annotations,
+    });
+    const cacheKey = `${sessionId}|${pageId}|${sig}`;
+    if (this.previewCache.has(cacheKey)) {
+      const hit = this.previewCache.get(cacheKey);
+      this.previewCache.delete(cacheKey);
+      this.previewCache.set(cacheKey, hit);
+      return hit;
+    }
+
     const canvas = await this.renderPageCanvas(sessionId, pageId, {
       variant,
       includeAnnotations,
     });
     const blob = await canvasToBlob(canvas, variant === "thumb" ? "image/jpeg" : "image/png", 0.84);
     const url = URL.createObjectURL(blob);
-    this.objectUrls.push(url);
-    if (this.objectUrls.length > 160) {
-      URL.revokeObjectURL(this.objectUrls.shift());
+    this.previewCache.set(cacheKey, url);
+    if (this.previewCache.size > 100) {
+      const oldestKey = this.previewCache.keys().next().value;
+      URL.revokeObjectURL(this.previewCache.get(oldestKey));
+      this.previewCache.delete(oldestKey);
     }
     return url;
   }
@@ -615,7 +635,7 @@ class ClientEngine {
       } else if (req.action === "set_crop") {
         t.crop = req.crop;
       } else if (req.action === "set_page_quad") {
-        t.page_quad = req.page_quad;
+        t.page_quad = req.page_quad ? structuredClone(req.page_quad) : null;
         if (req.white_border_pct != null) t.white_border_pct = req.white_border_pct;
         if (req.edge_clean_pct != null) t.edge_clean_pct = req.edge_clean_pct;
       } else if (req.action === "set_white_border") {
@@ -662,7 +682,7 @@ class ClientEngine {
         det = detectPageBoundaryImageData(imgData);
         if (det.detected) {
           page.transform.page_quad = det.quad;
-          page.transform.edge_clean_pct = req.edge_clean_pct ?? 0.8;
+          page.transform.edge_clean_pct = req.edge_clean_pct ?? 1.4;
         }
       }
       page.transform.white_border_pct = req.white_border_pct ?? 5.0;
@@ -757,12 +777,6 @@ class ClientEngine {
 
     for (let i = 0; i < selected.length; i++) {
       const page = selected[i];
-      const canvas = await this.renderPageCanvas(sessionId, page.id, {
-        variant: "editor",
-        includeAnnotations: true,
-        maxDim: maxRenderDim,
-      });
-
       const canPreserveVector =
         page.source_type === "pdf" &&
         page.filter.preset === "none" &&
@@ -788,6 +802,11 @@ class ClientEngine {
         copied.setRotation(degrees((curRot + (page.transform.rotation || 0)) % 360));
         outPage = outPdf.addPage(copied);
       } else {
+        const canvas = await this.renderPageCanvas(sessionId, page.id, {
+          variant: "editor",
+          includeAnnotations: true,
+          maxDim: maxRenderDim,
+        });
         const pxToPt = 72.0 / 150.0;
         const natW = canvas.width * pxToPt;
         const natH = canvas.height * pxToPt;
@@ -805,12 +824,16 @@ class ClientEngine {
         const dw = natW * sc, dh = natH * sc;
         const dx = (pw - dw) / 2, dy = (ph - dh) / 2;
 
-        const isBw = page.filter.preset === "handwritten_bw" || page.filter.preset === "bleed_through_killer";
+        const isBw =
+          page.filter.preset === "handwritten_bw" ||
+          page.filter.preset === "bleed_through_killer" ||
+          (page.filter.preset === "omnifix" && page.filter.preserve_color === false);
         const blob = await canvasToBlob(canvas, isBw ? "image/png" : "image/jpeg", 0.88);
         const ab = await blob.arrayBuffer();
         const imgObj = isBw ? await outPdf.embedPng(ab) : await outPdf.embedJpg(ab);
         outPage.drawImage(imgObj, { x: dx, y: dy, width: dw, height: dh });
       }
+      if (i % 3 === 2) await new Promise((r) => setTimeout(r, 0));
 
       const { width: pw, height: ph } = outPage.getSize();
       if (payload.page_numbers) {

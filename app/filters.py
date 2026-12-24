@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Dict
+from typing import Dict, Optional
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 from scipy import ndimage
 
 from app.models import FilterPreset, FilterSettings
@@ -18,6 +18,16 @@ PRESET_DEFAULTS: Dict[FilterPreset, FilterSettings] = {
         ink_darkness=50,
         white_balance=50,
         sharpness=0,
+        remove_lines=False,
+        preserve_color=True,
+    ),
+    "omnifix": FilterSettings(
+        preset="omnifix",
+        noise_suppression=84,
+        contrast=78,
+        ink_darkness=82,
+        white_balance=94,
+        sharpness=52,
         remove_lines=False,
         preserve_color=True,
     ),
@@ -79,32 +89,43 @@ def get_preset_defaults() -> Dict[str, dict]:
     return {k: v.model_dump() for k, v in PRESET_DEFAULTS.items()}
 
 
-def _estimate_local_background(lum: np.ndarray) -> np.ndarray:
-    """Estimate uneven paper illumination/shadows smoothly and quickly."""
-    h, w = lum.shape
+def _estimate_local_background_rgb(
+    rgb: np.ndarray,
+    work_pil: Optional[Image.Image] = None,
+) -> np.ndarray:
+    """Estimate uneven paper illumination across all 3 RGB channels in one downsampled pass."""
+    h, w, _ = rgb.shape
     min_dim = min(h, w)
     if min_dim < 16:
-        return np.full_like(lum, float(np.max(lum)) if lum.size else 255.0)
+        return np.full_like(rgb, 255.0)
 
-    scale = max(1, min_dim // 360)
+    scale = max(1, min_dim // 320)
     if scale > 1:
         small_w = max(8, w // scale)
         small_h = max(8, h // scale)
-        pil_lum = Image.fromarray(np.clip(lum, 0, 255).astype(np.uint8), mode="L")
-        lum_small = np.asarray(
-            pil_lum.resize((small_w, small_h), Image.Resampling.BILINEAR),
-            dtype=np.float32,
-        )
+        if work_pil is not None:
+            rgb_small = np.asarray(
+                work_pil.resize((small_w, small_h), Image.Resampling.BILINEAR),
+                dtype=np.float32,
+            )
+        else:
+            # Strided numpy slice avoids allocating/clipping a full-res uint8 intermediate
+            sampled = rgb[::scale, ::scale]
+            rgb_small = np.asarray(
+                Image.fromarray(np.clip(sampled, 0, 255).astype(np.uint8), mode="RGB").resize(
+                    (small_w, small_h), Image.Resampling.BILINEAR
+                ),
+                dtype=np.float32,
+            )
     else:
-        lum_small = lum
+        rgb_small = rgb
 
-    # Closing-like dilation removes ink strokes to leave paper surface
-    k = max(9, (min(lum_small.shape) // 22) | 1)
-    dilated = ndimage.maximum_filter(lum_small, size=k)
-    bg_small = ndimage.gaussian_filter(dilated, sigma=max(2.5, k * 0.48))
+    k = max(9, (min(rgb_small.shape[:2]) // 22) | 1)
+    dilated = ndimage.maximum_filter(rgb_small, size=(k, k, 1))
+    bg_small = ndimage.gaussian_filter(dilated, sigma=(max(2.5, k * 0.48), max(2.5, k * 0.48), 0.0))
 
     if scale > 1:
-        pil_bg = Image.fromarray(np.clip(bg_small, 0, 255).astype(np.uint8), mode="L")
+        pil_bg = Image.fromarray(np.clip(bg_small, 0, 255).astype(np.uint8), mode="RGB")
         bg = np.asarray(
             pil_bg.resize((w, h), Image.Resampling.BILINEAR), dtype=np.float32
         )
@@ -132,12 +153,59 @@ def _suppress_ruled_lines(darkness: np.ndarray) -> np.ndarray:
     return np.maximum(0.0, darkness - 0.92 * line_signal)
 
 
+def _estimate_local_lum_bg(
+    lum: np.ndarray,
+    work_pil: Optional[Image.Image] = None,
+    target_dim: int = 320,
+    win_div: int = 22,
+    sigma_mult: float = 0.48,
+) -> np.ndarray:
+    """Estimate uneven illumination on grayscale luminance at a configurable spatial scale."""
+    h, w = lum.shape
+    min_dim = min(h, w)
+    if min_dim < 16:
+        return np.full_like(lum, 255.0)
+    scale = max(1, min_dim // target_dim)
+    if scale > 1:
+        sw, sh = max(8, w // scale), max(8, h // scale)
+        if work_pil is not None:
+            l_sm = np.asarray(
+                work_pil.convert("L").resize((sw, sh), Image.Resampling.BILINEAR),
+                dtype=np.float32,
+            )
+        else:
+            sampled = lum[::scale, ::scale]
+            l_sm = np.asarray(
+                Image.fromarray(np.clip(sampled, 0, 255).astype(np.uint8), mode="L").resize(
+                    (sw, sh), Image.Resampling.BILINEAR
+                ),
+                dtype=np.float32,
+            )
+        k = max(7, (min(sh, sw) // win_div) | 1)
+        bg_sm = ndimage.gaussian_filter(
+            ndimage.maximum_filter(l_sm, size=k), sigma=max(1.8, k * sigma_mult)
+        )
+        local_bg = np.asarray(
+            Image.fromarray(np.clip(bg_sm, 0, 255).astype(np.uint8), mode="L").resize(
+                (w, h), Image.Resampling.BILINEAR
+            ),
+            dtype=np.float32,
+        )
+    else:
+        k = max(7, (min_dim // win_div) | 1)
+        local_bg = ndimage.gaussian_filter(
+            ndimage.maximum_filter(lum, size=k), sigma=max(1.8, k * sigma_mult)
+        )
+    return np.maximum(local_bg, 32.0)
+
+
 def _filter_noise_components(
     darkness: np.ndarray,
     noise_suppression: int,
     preset: FilterPreset,
+    tight_darkness: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Suppress bleed-through ghost text and isolated dust speckles via dual-threshold hysteresis."""
+    """Suppress bleed-through ghost text, smudges, and isolated dust speckles via dual-threshold hysteresis."""
     if noise_suppression <= 0:
         return np.ones_like(darkness, dtype=bool)
 
@@ -150,7 +218,11 @@ def _filter_noise_components(
     local_std = np.sqrt(np.maximum(local_sq - local_mean * local_mean, 0.0))
 
     ns = noise_suppression / 100.0
-    if preset == "bleed_through_killer":
+    if preset == "omnifix":
+        soft_floor = 0.05 + 0.12 * ns
+        core_floor = 0.16 + 0.20 * ns
+        sauvola_k = 0.20 + 0.22 * ns
+    elif preset == "bleed_through_killer":
         soft_floor = 0.06 + 0.14 * ns
         core_floor = 0.18 + 0.24 * ns
         sauvola_k = 0.22 + 0.24 * ns
@@ -173,28 +245,87 @@ def _filter_noise_components(
     adaptive_soft = np.maximum(soft_floor, local_mean + sauvola_k * 0.45 * std_term)
     adaptive_core = np.maximum(core_floor, local_mean + sauvola_k * 0.85 * std_term)
 
-    mask_soft = darkness >= adaptive_soft
-    mask_core = darkness >= adaptive_core
+    if preset == "omnifix" and tight_darkness is not None:
+        # Require letter-scale stroke contrast so broad smudges/shadows/stains drop out completely
+        stroke_sig = 0.65 * tight_darkness + 0.35 * darkness
+        mask_soft = (
+            (darkness >= adaptive_soft)
+            & (tight_darkness >= soft_floor * 0.55)
+            & (stroke_sig >= soft_floor * 0.85)
+        )
+        mask_core = (
+            (darkness >= adaptive_core)
+            & (tight_darkness >= core_floor * 0.55)
+            & (stroke_sig >= core_floor * 0.82)
+        )
+    else:
+        mask_soft = darkness >= adaptive_soft
+        mask_core = darkness >= adaptive_core
 
     if not np.any(mask_soft):
         return np.zeros_like(darkness, dtype=bool)
 
     # Hysteresis: keep soft connected components only if they contain strong ink core pixels
-    # AND exceed tiny dust speckle area unless very high contrast.
+    # AND exceed tiny dust speckle area unless crisp punctuation/dots near real strokes.
     labeled, num_features = ndimage.label(mask_soft)
     if num_features == 0:
         return np.zeros_like(darkness, dtype=bool)
 
-    idx = np.arange(1, num_features + 1)
-    has_core = ndimage.maximum(mask_core.astype(np.int32), labels=labeled, index=idx) > 0
-    areas = ndimage.sum(mask_soft.astype(np.int32), labels=labeled, index=idx)
-    peak_darkness = ndimage.maximum(darkness, labels=labeled, index=idx)
+    # Vectorized O(N) C reductions instead of per-label scipy.ndimage.sum/maximum (which stall on 100k+ labels)
+    areas = np.bincount(labeled.ravel(), minlength=num_features + 1)[1:]
+
+    has_core_lut = np.zeros(num_features + 1, dtype=bool)
+    core_labs = labeled[mask_core]
+    if core_labs.size:
+        has_core_lut[core_labs] = True
+
+    peak_thresh = min(0.85, core_floor + 0.22)
+    has_peak_lut = np.zeros(num_features + 1, dtype=bool)
+    peak_labs = labeled[darkness >= peak_thresh]
+    if peak_labs.size:
+        has_peak_lut[peak_labs] = True
 
     # Resolution-scaled minimum speckle area; preserve dark punctuation dots (high peak_darkness)
     min_speckle_area = max(2, int((min_dim / 900.0) ** 2 * (3 + 12 * ns)))
-    keep_component = has_core & (
-        (areas >= min_speckle_area) | (peak_darkness >= min(0.85, core_floor + 0.22))
-    )
+
+    if preset == "omnifix":
+        min_letter_area = max(min_speckle_area * 2, int((min_dim / 650.0) ** 2 * 10))
+        major_comp = has_core_lut[1:] & (areas >= min_letter_area)
+        if np.any(major_comp):
+            major_lut = np.zeros(num_features + 1, dtype=bool)
+            major_lut[1:] = major_comp
+            major_mask = major_lut[labeled]
+
+            # Fast O(N) downsampled dilation (~2.5% page radius) so dots on i/j & periods stay crisp
+            # while stray margin specks/dust far from text are discarded
+            step = max(1, min_dim // 420)
+            ch = (h + step - 1) // step
+            cw = (w + step - 1) // step
+            ys, xs = np.nonzero(major_mask)
+            coarse = np.zeros((ch, cw), dtype=np.uint8)
+            coarse[ys // step, xs // step] = 1
+            dot_win = max(5, (min(ch, cw) // 22) | 1)
+            coarse_dil = ndimage.maximum_filter(coarse, size=dot_win) > 0
+            yi = np.minimum(np.arange(h) // step, ch - 1)[:, None]
+            xi = np.minimum(np.arange(w) // step, cw - 1)[None, :]
+            near_letter_mask = coarse_dil[yi, xi]
+
+            has_near_lut = np.zeros(num_features + 1, dtype=bool)
+            near_labs = labeled[near_letter_mask]
+            if near_labs.size:
+                has_near_lut[near_labs] = True
+
+            keep_component = has_core_lut[1:] & (
+                major_comp | ((areas >= min_speckle_area) & has_peak_lut[1:] & has_near_lut[1:])
+            )
+        else:
+            keep_component = has_core_lut[1:] & (
+                (areas >= min_speckle_area) | has_peak_lut[1:]
+            )
+    else:
+        keep_component = has_core_lut[1:] & (
+            (areas >= min_speckle_area) | has_peak_lut[1:]
+        )
 
     lookup = np.zeros(num_features + 1, dtype=bool)
     lookup[1:] = keep_component
@@ -234,7 +365,19 @@ def enhance_document_image(
     rgb = np.asarray(work, dtype=np.float32)
     lum = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
 
-    local_bg = _estimate_local_background(lum)
+    use_color = settings.preserve_color and settings.preset in (
+        "omnifix",
+        "handwritten_clean",
+        "magic_boost",
+    )
+
+    if use_color:
+        bg_rgb = _estimate_local_background_rgb(rgb, work_pil=work)
+        local_bg = 0.299 * bg_rgb[..., 0] + 0.587 * bg_rgb[..., 1] + 0.114 * bg_rgb[..., 2]
+    else:
+        bg_rgb = None
+        local_bg = _estimate_local_lum_bg(lum, work_pil=work, target_dim=320, win_div=22, sigma_mult=0.48)
+
     wb = settings.white_balance / 100.0
     # Blend global white point (255) and local paper background by white_balance
     eff_bg = wb * local_bg + (1.0 - wb) * np.maximum(local_bg, 235.0)
@@ -244,14 +387,22 @@ def enhance_document_image(
     norm_lum = np.clip(lum / eff_bg, 0.0, 1.0)
     darkness = 1.0 - norm_lum
 
+    tight_darkness = None
+    if settings.preset == "omnifix":
+        tight_bg = _estimate_local_lum_bg(lum, work_pil=work, target_dim=440, win_div=38, sigma_mult=0.32)
+        tight_eff = wb * tight_bg + (1.0 - wb) * np.maximum(tight_bg, 235.0)
+        tight_darkness = 1.0 - np.clip(lum / np.maximum(tight_eff, 24.0), 0.0, 1.0)
+        darkness = np.maximum(darkness * 0.35 + tight_darkness * 0.65, np.minimum(darkness, tight_darkness))
+
     if settings.remove_lines:
         darkness = _suppress_ruled_lines(darkness)
 
-    # Filter out faint bleed-through, unwanted background text, and dust speckles
+    # Filter out faint bleed-through, unwanted background text, smudges, and dust speckles
     kept_mask = _filter_noise_components(
         darkness,
         noise_suppression=settings.noise_suppression,
         preset=settings.preset,
+        tight_darkness=tight_darkness,
     )
 
     # Suppress paper background cleanly to zero darkness
@@ -264,31 +415,16 @@ def enhance_document_image(
     ink_boost = 0.75 + (settings.ink_darkness / 100.0) * 1.15
     alpha = np.clip(clean_darkness * c_factor * ink_boost, 0.0, 1.0)
 
-    if settings.preset in ("handwritten_bw", "bleed_through_killer"):
-        # S-curve for crisp high-contrast handwritten ink while keeping slight anti-aliasing
-        gamma = 1.35 if settings.preset == "bleed_through_killer" else 1.2
-        alpha = np.where(alpha > 0.04, np.clip(alpha ** (1.0 / gamma) * 1.12, 0.0, 1.0), 0.0)
-
-    use_color = settings.preserve_color and settings.preset in (
-        "handwritten_clean",
-        "magic_boost",
-    )
+    if settings.preset in ("handwritten_bw", "bleed_through_killer", "omnifix"):
+        # S-curve for crisp high-contrast letter restoration while keeping clean anti-aliased edges
+        gamma = 1.35 if settings.preset == "bleed_through_killer" else 1.28 if settings.preset == "omnifix" else 1.2
+        gain = 1.18 if settings.preset == "omnifix" else 1.12
+        floor = 0.03 if settings.preset == "omnifix" else 0.04
+        alpha = np.where(alpha > floor, np.clip(alpha ** (1.0 / gamma) * gain, 0.0, 1.0), 0.0)
 
     if use_color:
-        # Normalize color channels against local paper tint to kill yellow/gray cast
-        bg_rgb = np.maximum(
-            np.stack(
-                [
-                    _estimate_local_background(rgb[..., 0]),
-                    _estimate_local_background(rgb[..., 1]),
-                    _estimate_local_background(rgb[..., 2]),
-                ],
-                axis=-1,
-            ),
-            24.0,
-        )
         eff_bg_rgb = wb * bg_rgb + (1.0 - wb) * np.maximum(bg_rgb, 235.0)
-        norm_rgb = np.clip(rgb / eff_bg_rgb, 0.0, 1.0)
+        norm_rgb = np.clip(rgb / np.maximum(eff_bg_rgb, 24.0), 0.0, 1.0)
 
         # Boost ink saturation & darken strokes proportionally to ink_darkness
         mean_rgb = np.mean(norm_rgb, axis=-1, keepdims=True)
@@ -304,10 +440,9 @@ def enhance_document_image(
         gray = (1.0 - alpha) * 255.0
         out = np.stack([gray, gray, gray], axis=-1)
 
-    if settings.sharpness > 0:
-        amt = (settings.sharpness / 100.0) * 0.85
-        blurred = ndimage.gaussian_filter(out, sigma=(0.8, 0.8, 0))
-        out = out + amt * (out - blurred)
-
     out_u8 = np.clip(out, 0, 255).astype(np.uint8)
-    return Image.fromarray(out_u8, mode="RGB")
+    result = Image.fromarray(out_u8, mode="RGB")
+    if settings.sharpness > 0:
+        pct = max(5, int(round((settings.sharpness / 100.0) * 95)))
+        result = result.filter(ImageFilter.UnsharpMask(radius=0.9, percent=pct, threshold=2))
+    return result

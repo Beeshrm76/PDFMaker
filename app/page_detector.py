@@ -9,7 +9,7 @@ from scipy import ndimage
 
 
 def _otsu_threshold(values: np.ndarray) -> float:
-    """Compute Otsu threshold for a 2D float array."""
+    """Compute Otsu threshold with plateau midpoint for a 2D float array."""
     flat = np.clip(values.ravel(), 0.0, 255.0)
     hist, bin_edges = np.histogram(flat, bins=256, range=(0.0, 255.0))
     total = float(flat.size)
@@ -27,26 +27,57 @@ def _otsu_threshold(values: np.ndarray) -> float:
     return float(np.mean(bin_centers[best_indices]))
 
 
-def _fit_trimmed_line(xs: np.ndarray, ys: np.ndarray) -> Optional[Tuple[float, float]]:
-    """Fit y = a * x + b robustly via two-pass residual trimming."""
-    if len(xs) < 6:
-        return None
-    spread = float(np.ptp(xs))
-    if spread < 4.0:
-        return float(0.0), float(np.median(ys))
-    try:
-        a, b = np.polyfit(xs, ys, 1)
-    except Exception:
-        return None
-    resid = np.abs(ys - (a * xs + b))
-    thresh = np.percentile(resid, 75)
-    keep = resid <= max(thresh, 1.5)
-    if np.sum(keep) >= 4 and np.ptp(xs[keep]) >= 2.0:
-        try:
-            a, b = np.polyfit(xs[keep], ys[keep], 1)
-        except Exception:
-            pass
-    return float(a), float(b)
+def _convex_hull(points: np.ndarray) -> np.ndarray:
+    """Andrew's monotone chain 2D convex hull returning vertices (M, 2)."""
+    pts = np.unique(points, axis=0)
+    if len(pts) <= 3:
+        return pts
+    order = np.lexsort((pts[:, 1], pts[:, 0]))
+    pts = pts[order]
+
+    def cross(o: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+        return float((a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - p_x_safe(o))) if False else float(
+            (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+        )
+
+    lower: List[np.ndarray] = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+
+    upper: List[np.ndarray] = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+
+    return np.array(lower[:-1] + upper[:-1], dtype=np.float64)
+
+
+def _simplify_hull_to_quad(hull: np.ndarray) -> np.ndarray:
+    """Iteratively remove the vertex with minimum triangle area until 4 corners remain."""
+    pts = [p.copy() for p in hull]
+    if len(pts) <= 4:
+        return np.array(pts, dtype=np.float64)
+
+    while len(pts) > 4:
+        n = len(pts)
+        min_area = 1e18
+        drop_idx = 0
+        for i in range(n):
+            p0 = pts[(i - 1) % n]
+            p1 = pts[i]
+            p2 = pts[(i + 1) % n]
+            area = abs(
+                (p0[0] * (p1[1] - p2[1]) + p1[0] * (p2[1] - p0[1]) + p2[0] * (p0[1] - p1[1]))
+                * 0.5
+            )
+            if area < min_area:
+                min_area = area
+                drop_idx = i
+        pts.pop(drop_idx)
+    return np.array(pts, dtype=np.float64)
 
 
 def _polygon_area(pts: List[List[float]]) -> float:
@@ -59,190 +90,281 @@ def _polygon_area(pts: List[List[float]]) -> float:
     return abs(area) * 0.5
 
 
+def _is_convex_quad(pts: List[List[float]]) -> bool:
+    if len(pts) != 4:
+        return False
+    signs = []
+    for i in range(4):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % 4]
+        x2, y2 = pts[(i + 2) % 4]
+        c = (x1 - x0) * (y2 - y1) - (y1 - y0) * (x2 - x1)
+        signs.append(c)
+    return (all(s > 1e-6 for s in signs) or all(s < -1e-6 for s in signs))
+
+
 def _order_quad_tl_tr_br_bl(pts: np.ndarray) -> List[List[float]]:
-    """Order 4 points reliably into [TL, TR, BR, BL]."""
+    """Order 4 points reliably into [TL, TR, BR, BL] using top-pair leftmost rule."""
     pts = np.asarray(pts, dtype=np.float64)
     center = pts.mean(axis=0)
     angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
-    # Sort clockwise starting from top-left (-pi .. pi):
-    # Top-left has angle roughly -3pi/4, TR -pi/4, BR +pi/4, BL +3pi/4
-    order = np.argsort(angles)
-    pts_cw = pts[order]
-    # Rotate so TL (smallest x+y) is index 0
-    tl_idx = int(np.argmin(pts_cw[:, 0] + pts_cw[:, 1]))
+    pts_cw = pts[np.argsort(angles)]
+    # Pick the two topmost vertices (smallest y); whichever is farther left (smaller x) is TL
+    top_two = np.argsort(pts_cw[:, 1])[:2]
+    tl_idx = int(top_two[0] if pts_cw[top_two[0], 0] <= pts_cw[top_two[1], 0] else top_two[1])
     ordered = np.roll(pts_cw, -tl_idx, axis=0)
     return [[float(p[0]), float(p[1])] for p in ordered]
 
 
-def detect_page_boundary(img: Image.Image) -> dict:
-    """Detect the 4-corner quadrilateral of a physical page against desk/table background.
+def _compute_paper_component(arr_rgb: np.ndarray) -> Tuple[Optional[np.ndarray], np.ndarray, np.ndarray]:
+    """Segment the paper sheet using neutral-smooth paper score (chroma + texture + closed lum)."""
+    sh, sw, _ = arr_rgb.shape
 
-    Returns dict with keys:
-      - quad: [[tl_x, tl_y], [tr_x, tr_y], [br_x, br_y], [bl_x, bl_y]] in [0, 1]
-      - detected: bool
-      - confidence: float in [0, 1]
-    """
+    lum = 0.299 * arr_rgb[..., 0] + 0.587 * arr_rgb[..., 1] + 0.114 * arr_rgb[..., 2]
+    chroma = np.max(arr_rgb, axis=-1) - np.min(arr_rgb, axis=-1)
+    sat = chroma / np.maximum(np.max(arr_rgb, axis=-1), 1.0)
+
+    # Morphological closing on luminance erases dark pen/ruled lines inside the sheet
+    closed_l = ndimage.minimum_filter(ndimage.maximum_filter(lum, size=7), size=7)
+    chroma_avg = ndimage.uniform_filter(chroma, size=9)
+    sat_avg = ndimage.uniform_filter(sat, size=9)
+
+    lm = ndimage.uniform_filter(closed_l, size=15)
+    lstd = np.sqrt(np.maximum(ndimage.uniform_filter(closed_l * closed_l, size=15) - lm * lm, 0.0))
+
+    # Neutral smooth paper score: rejects colorful/patterned backgrounds (floral bedsheets, wood, desks)
+    score_neutral = np.clip(
+        closed_l - 3.2 * chroma_avg - 240.0 * sat_avg - 2.0 * lstd, 0.0, 255.0
+    )
+
+    # Secondary fallback score for lightly tinted/shadowed sheets on solid dark/medium desks
+    score_bright = np.clip(closed_l - 0.52 * sat_avg * 255.0, 0.0, 255.0)
+
+    ring_w = max(2, int(sw * 0.03))
+    ring_h = max(2, int(sh * 0.03))
+    border_mask = np.zeros((sh, sw), dtype=bool)
+    border_mask[:ring_h, :] = True
+    border_mask[-ring_h:, :] = True
+    border_mask[:, :ring_w] = True
+    border_mask[:, -ring_w:] = True
+
+    border_bright = float(score_neutral[border_mask].mean())
+    center_bright = float(
+        score_neutral[sh // 4 : (3 * sh) // 4, sw // 4 : (3 * sw) // 4].mean()
+    )
+    if border_bright > 212.0 and center_bright > 212.0:
+        return None, closed_l, score_neutral
+
+    def eval_sig(sig: np.ndarray) -> Tuple[np.ndarray, float, float]:
+        t = _otsu_threshold(sig)
+        fg = sig >= t
+        if not np.any(fg) or not np.any(~fg):
+            return fg, 0.0, t
+        return fg, float(sig[fg].mean() - sig[~fg].mean()), t
+
+    fg_n, sep_n, t_n = eval_sig(score_neutral)
+    fg_b, sep_b, t_b = eval_sig(score_bright)
+
+    if sep_n >= 14.0:
+        fg, sep, thresh, sig_used = fg_n, sep_n, t_n, score_neutral
+    elif sep_b >= 14.0:
+        fg, sep, thresh, sig_used = fg_b, sep_b, t_b, score_bright
+    else:
+        return None, closed_l, score_neutral
+
+    mask = ndimage.binary_fill_holes(fg)
+    mask = ndimage.binary_opening(mask, iterations=3)
+
+    labeled, num_comp = ndimage.label(mask)
+    if num_comp == 0:
+        return None, closed_l, sig_used
+
+    areas = ndimage.sum(mask, labels=labeled, index=np.arange(1, num_comp + 1))
+    best_idx = int(np.argmax(areas)) + 1
+    best_area = float(areas[best_idx - 1])
+    area_ratio = best_area / float(sw * sh)
+
+    if area_ratio < 0.05 or area_ratio > 0.985:
+        return None, closed_l, sig_used
+
+    comp = labeled == best_idx
+    comp = ndimage.binary_dilation(comp, iterations=3) & (sig_used >= thresh)
+    comp = ndimage.binary_fill_holes(comp)
+    return comp, closed_l, sig_used
+
+
+def _fit_line_2d_perp(points: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Fit a robust 2D line (point_on_line, unit_dir) via trimmed PCA / TLS."""
+    if len(points) < 5:
+        return None
+
+    def pca_fit(pts: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        mean = pts.mean(axis=0)
+        centered = pts - mean
+        _, _, vt = np.linalg.svd(centered, full_matrices=False)
+        direction = vt[0]
+        norm = np.linalg.norm(direction)
+        direction = direction / norm if norm >= 1e-8 else np.array([1.0, 0.0])
+        return mean, direction
+
+    mean, direction = pca_fit(points)
+    normal = np.array([-direction[1], direction[0]])
+    dists = np.abs((points - mean) @ normal)
+    cutoff = max(1.2, float(np.percentile(dists, 68)))
+    inliers = points[dists <= cutoff]
+    if len(inliers) >= 4:
+        mean, direction = pca_fit(inliers)
+    return mean, direction
+
+
+def _refine_quad_along_segments(
+    quad_px: np.ndarray,
+    boundary_pts: np.ndarray,
+    grad_mag: np.ndarray,
+    sw: int,
+    sh: int,
+) -> np.ndarray:
+    """Refine each hull segment [TL->TR, TR->BR, BR->BL, BL->TL] with strict divergence guards."""
+    lines: List[Optional[Tuple[np.ndarray, np.ndarray]]] = []
+
+    for i in range(4):
+        p0 = quad_px[i]
+        p1 = quad_px[(i + 1) % 4]
+        vec = p1 - p0
+        seg_len = float(np.linalg.norm(vec))
+        if seg_len < 16.0:
+            lines.append(None)
+            continue
+        tang = vec / seg_len
+        norm = np.array([-tang[1], tang[0]])
+
+        rel = boundary_pts - p0
+        proj_t = rel @ tang
+        proj_n = rel @ norm
+        band = max(4.0, min(12.0, seg_len * 0.045))
+        near = (
+            (proj_t >= seg_len * 0.12)
+            & (proj_t <= seg_len * 0.88)
+            & (np.abs(proj_n) <= band)
+        )
+        edge_pts = [boundary_pts[near]]
+
+        search_half = max(4, min(14, int(round(seg_len * 0.045))))
+        ridge_list: List[np.ndarray] = []
+        for frac in np.linspace(0.12, 0.88, 32):
+            base = p0 + vec * frac
+            offs = np.arange(-search_half, search_half + 1)
+            cands = base[None, :] + offs[:, None] * norm[None, :]
+            xs = np.round(cands[:, 0]).astype(int)
+            ys = np.round(cands[:, 1]).astype(int)
+            valid = (xs >= 1) & (xs < sw - 1) & (ys >= 1) & (ys < sh - 1)
+            if not np.any(valid):
+                continue
+            gvals = grad_mag[ys[valid], xs[valid]]
+            peak_idx = int(np.argmax(gvals))
+            if gvals[peak_idx] > 4.0:
+                ridge_list.append(cands[valid][peak_idx])
+
+        if ridge_list:
+            edge_pts.append(np.array(ridge_list, dtype=np.float64))
+
+        combined = np.vstack([a for a in edge_pts if len(a) > 0]) if any(len(a) > 0 for a in edge_pts) else np.empty((0, 2))
+        lines.append(_fit_line_2d_perp(combined))
+
+    if any(ln is None for ln in lines):
+        return quad_px
+
+    def intersect_lines(l1: Tuple[np.ndarray, np.ndarray], l2: Tuple[np.ndarray, np.ndarray]) -> Optional[np.ndarray]:
+        p1, d1 = l1
+        p2, d2 = l2
+        a = np.column_stack([d1, -d2])
+        det = float(np.linalg.det(a))
+        if abs(det) < 0.08:  # Reject near-parallel intersections that shoot off-image
+            return None
+        t = np.linalg.solve(a, p2 - p1)
+        return p1 + t[0] * d1
+
+    corners = []
+    max_shift = max(sw, sh) * 0.14
+    for i in range(4):
+        prev_l = lines[(i - 1) % 4]
+        curr_l = lines[i]
+        pt = intersect_lines(prev_l, curr_l)  # type: ignore[arg-type]
+        if pt is None or not np.all(np.isfinite(pt)):
+            return quad_px
+        # Reject corner if refinement drifted way off the hull corner
+        if float(np.linalg.norm(pt - quad_px[i])) > max_shift:
+            return quad_px
+        corners.append(pt)
+    return np.array(corners, dtype=np.float64)
+
+
+def detect_page_boundary(img: Image.Image) -> dict:
+    """Detect the 4-corner quadrilateral of a physical page against desk/bedsheet/table background."""
     rgb = img.convert("RGB")
     w, h = rgb.size
     full_quad = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
     if min(w, h) < 40:
         return {"quad": full_quad, "detected": False, "confidence": 0.0}
 
-    max_dim = 400
+    max_dim = 360
     scale = min(1.0, max_dim / max(w, h))
     sw = max(32, int(round(w * scale)))
     sh = max(32, int(round(h * scale)))
     small = rgb.resize((sw, sh), Image.Resampling.BILINEAR) if scale < 1.0 else rgb
 
     arr = np.asarray(small, dtype=np.float32)
-    smooth = ndimage.gaussian_filter(arr, sigma=(1.2, 1.2, 0.0))
-
-    lum = 0.299 * smooth[..., 0] + 0.587 * smooth[..., 1] + 0.114 * smooth[..., 2]
-    max_c = np.max(smooth, axis=-1)
-    min_c = np.min(smooth, axis=-1)
-    sat = (max_c - min_c) / np.maximum(max_c, 1.0)
-
-    # Paper score: bright & neutral (desk/wood/fabric tends to be darker or more saturated)
-    score = np.clip(lum - 0.52 * sat * 255.0, 0.0, 255.0)
-
-    # Check if image already appears to be a clean full-frame digital page
-    ring_w = max(2, int(sw * 0.04))
-    ring_h = max(2, int(sh * 0.04))
-    border_mask = np.zeros((sh, sw), dtype=bool)
-    border_mask[:ring_h, :] = True
-    border_mask[-ring_h:, :] = True
-    border_mask[:, :ring_w] = True
-    border_mask[:, -ring_w:] = True
-    border_mean = float(score[border_mask].mean())
-    center_mean = float(score[sh // 4 : (3 * sh) // 4, sw // 4 : (3 * sw) // 4].mean())
-
-    thresh = _otsu_threshold(score)
-    fg = score >= thresh
-    bg = ~fg
-    if not np.any(fg) or not np.any(bg):
-        return {"quad": full_quad, "detected": False, "confidence": 0.0}
-
-    sep = float(score[fg].mean() - score[bg].mean())
-    if sep < 18.0 or (border_mean > 215.0 and center_mean > 215.0):
+    comp, lum_closed, sig_used = _compute_paper_component(arr)
+    if comp is None:
         return {"quad": full_quad, "detected": False, "confidence": 0.1}
 
-    # Clean mask: fill ink holes inside sheet, close small edge breaks, drop tiny desk clutter
-    mask = ndimage.binary_fill_holes(fg)
-    mask = ndimage.binary_closing(mask, iterations=3)
-    mask = ndimage.binary_fill_holes(mask)
-    mask = ndimage.binary_opening(mask, iterations=2)
-
-    labeled, num_comp = ndimage.label(mask)
-    if num_comp == 0:
-        return {"quad": full_quad, "detected": False, "confidence": 0.0}
-
-    areas = ndimage.sum(mask, labels=labeled, index=np.arange(1, num_comp + 1))
-    best_idx = int(np.argmax(areas)) + 1
-    best_area = float(areas[best_idx - 1])
-    total_area = float(sw * sh)
-    area_ratio = best_area / total_area
-
-    if area_ratio < 0.07 or area_ratio > 0.965:
-        return {"quad": full_quad, "detected": False, "confidence": 0.15}
-
-    comp = labeled == best_idx
-    comp = ndimage.binary_fill_holes(comp)
     eroded = ndimage.binary_erosion(comp)
     boundary = comp ^ eroded
     ys, xs = np.where(boundary)
     if len(xs) < 24:
         return {"quad": full_quad, "detected": False, "confidence": 0.1}
 
-    pts = np.stack([xs.astype(np.float64), ys.astype(np.float64)], axis=1)
+    boundary_pts = np.stack([xs.astype(np.float64), ys.astype(np.float64)], axis=1)
+    hull = _convex_hull(boundary_pts)
+    quad_px = _simplify_hull_to_quad(hull)
+    if len(quad_px) != 4:
+        return {"quad": full_quad, "detected": False, "confidence": 0.1}
 
-    # Sweep orientation in [-45, 45) degrees to find minimum-area oriented rectangle
-    angles = np.deg2rad(np.arange(-45.0, 45.0, 1.0))
-    cos_a = np.cos(angles)
-    sin_a = np.sin(angles)
-    # Vectorized rotation: shape (num_angles, num_pts)
-    u_all = np.outer(cos_a, pts[:, 0]) + np.outer(sin_a, pts[:, 1])
-    v_all = np.outer(-sin_a, pts[:, 0]) + np.outer(cos_a, pts[:, 1])
-    rect_areas = (u_all.max(axis=1) - u_all.min(axis=1)) * (
-        v_all.max(axis=1) - v_all.min(axis=1)
+    quad_ordered_norm = _order_quad_tl_tr_br_bl(
+        np.stack([quad_px[:, 0] / sw, quad_px[:, 1] / sh], axis=1)
     )
-    best_a_idx = int(np.argmin(rect_areas))
-    theta = float(angles[best_a_idx])
-    u = u_all[best_a_idx]
-    v = v_all[best_a_idx]
+    quad_px_ordered = np.array(
+        [[p[0] * sw, p[1] * sh] for p in quad_ordered_norm], dtype=np.float64
+    )
 
-    u0, u1 = float(u.min()), float(u.max())
-    v0, v1 = float(v.min()), float(v.max())
-    uw = max(1.0, u1 - u0)
-    vh = max(1.0, v1 - v0)
+    # Gradient of the paper-vs-background signal cleanly marks paper borders even on cream bedsheets
+    gx = ndimage.sobel(sig_used, axis=1)
+    gy = ndimage.sobel(sig_used, axis=0)
+    grad_mag = np.hypot(gx, gy) / 4.0
 
-    # Base fallback corners from oriented bounding rectangle
-    rect_uv = np.array([[u0, v0], [u1, v0], [u1, v1], [u0, v1]], dtype=np.float64)
-
-    # Refine to perspective quadrilateral by fitting lines to each of the 4 sides
-    u_norm = (u - u0) / uw
-    v_norm = (v - v0) / vh
-    edge_band = 0.14
-    corner_excl = 0.10
-
-    top_mask = (v_norm <= edge_band) & (u_norm >= corner_excl) & (u_norm <= 1.0 - corner_excl)
-    bot_mask = (v_norm >= 1.0 - edge_band) & (u_norm >= corner_excl) & (u_norm <= 1.0 - corner_excl)
-    left_mask = (u_norm <= edge_band) & (v_norm >= corner_excl) & (v_norm <= 1.0 - corner_excl)
-    right_mask = (u_norm >= 1.0 - edge_band) & (v_norm >= corner_excl) & (v_norm <= 1.0 - corner_excl)
-
-    top_line = _fit_trimmed_line(u[top_mask], v[top_mask])
-    bot_line = _fit_trimmed_line(u[bot_mask], v[bot_mask])
-    left_line = _fit_trimmed_line(v[left_mask], u[left_mask])
-    right_line = _fit_trimmed_line(v[right_mask], u[right_mask])
-
-    quad_uv = rect_uv
-    if top_line and bot_line and left_line and right_line:
-        def intersect_hv(h_line: Tuple[float, float], v_line: Tuple[float, float]) -> Optional[Tuple[float, float]]:
-            a, b = h_line  # v = a*u + b
-            c, d = v_line  # u = c*v + d
-            denom = 1.0 - a * c
-            if abs(denom) < 1e-4:
-                return None
-            uu = (c * b + d) / denom
-            vv = a * uu + b
-            return uu, vv
-
-        tl = intersect_hv(top_line, left_line)
-        tr = intersect_hv(top_line, right_line)
-        br = intersect_hv(bot_line, right_line)
-        bl = intersect_hv(bot_line, left_line)
-        if tl and tr and br and bl:
-            cand = np.array([tl, tr, br, bl], dtype=np.float64)
-            # Validate corners stay close to image bounds
-            if np.all(np.isfinite(cand)):
-                quad_uv = cand
-
-    # Rotate back from (u, v) to (x, y)
-    c_th, s_th = np.cos(theta), np.sin(theta)
+    refined_px = _refine_quad_along_segments(quad_px_ordered, boundary_pts, grad_mag, sw, sh)
     xy = np.stack(
         [
-            c_th * quad_uv[:, 0] - s_th * quad_uv[:, 1],
-            s_th * quad_uv[:, 0] + c_th * quad_uv[:, 1],
+            np.clip(refined_px[:, 0] / sw, 0.0, 1.0),
+            np.clip(refined_px[:, 1] / sh, 0.0, 1.0),
         ],
         axis=1,
     )
-    xy[:, 0] = np.clip(xy[:, 0] / sw, 0.0, 1.0)
-    xy[:, 1] = np.clip(xy[:, 1] / sh, 0.0, 1.0)
-
     ordered = _order_quad_tl_tr_br_bl(xy)
-    if _polygon_area(ordered) < 0.06:
-        # Fallback to oriented rect
-        xy_rect = np.stack(
-            [
-                c_th * rect_uv[:, 0] - s_th * rect_uv[:, 1],
-                s_th * rect_uv[:, 0] + c_th * rect_uv[:, 1],
-            ],
-            axis=1,
-        )
-        xy_rect[:, 0] = np.clip(xy_rect[:, 0] / sw, 0.0, 1.0)
-        xy_rect[:, 1] = np.clip(xy_rect[:, 1] / sh, 0.0, 1.0)
-        ordered = _order_quad_tl_tr_br_bl(xy_rect)
 
-    conf = min(1.0, sep / 70.0)
+    hull_area = _polygon_area(quad_ordered_norm)
+    ref_area = _polygon_area(ordered)
+    if (
+        not _is_convex_quad(ordered)
+        or ref_area < 0.05
+        or ref_area < hull_area * 0.72
+        or ref_area > hull_area * 1.30
+    ):
+        ordered = quad_ordered_norm
+
+    fg_mean = float(np.mean(sig_used[comp]))
+    bg_mean = float(np.mean(sig_used[~comp])) if np.any(~comp) else fg_mean
+    conf = min(1.0, max(0.35, abs(fg_mean - bg_mean) / 55.0))
     return {"quad": ordered, "detected": True, "confidence": round(conf, 3)}
 
 
@@ -294,11 +416,12 @@ def warp_page_quad_pil(
     except np.linalg.LinAlgError:
         return img
 
+    resampling = Image.Resampling.BILINEAR if max(out_w, out_h) > 1000 else Image.Resampling.BICUBIC
     warped = img.transform(
         (out_w, out_h),
         Image.Transform.PERSPECTIVE,
         coeffs,
-        resample=Image.Resampling.BICUBIC,
+        resample=resampling,
         fillcolor=(255, 255, 255),
     )
 
@@ -333,12 +456,10 @@ def transform_quad_for_action(
     tl, tr, br, bl = quad
 
     if action == "rotate_cw":
-        # (x, y) -> (1 - y, x); [TL, TR, BR, BL] <- [BL, TL, TR, BR]
         rot = lambda p: [round(1.0 - p[1], 6), round(p[0], 6)]
         return [rot(bl), rot(tl), rot(tr), rot(br)]
 
     if action == "rotate_ccw":
-        # (x, y) -> (y, 1 - x); [TL, TR, BR, BL] <- [TR, BR, BL, TL]
         rot = lambda p: [round(p[1], 6), round(1.0 - p[0], 6)]
         return [rot(tr), rot(br), rot(bl), rot(tl)]
 

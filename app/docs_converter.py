@@ -6,7 +6,7 @@ import base64
 import html
 import io
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple
+from typing import Callable, Iterable, List, Optional, Tuple
 
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -29,6 +29,7 @@ def _add_formatted_pdf_page_to_docx(
     pdf_page: pymupdf.Page,
     include_tables: bool = True,
     fallback_image: Optional[Image.Image] = None,
+    fallback_fn: Optional[Callable[[], Image.Image]] = None,
 ) -> bool:
     """Extract structured paragraphs, headings, tables, and images from a PyMuPDF page into DOCX.
 
@@ -40,8 +41,12 @@ def _add_formatted_pdf_page_to_docx(
     table_rects: List[pymupdf.Rect] = []
     if include_tables:
         try:
-            tabs = pdf_page.find_tables()
-            for tab in tabs.tables:
+            # Skip slow table detection on pages without vector line/box drawings
+            if len(pdf_page.get_drawings()) >= 2:
+                tabs = pdf_page.find_tables()
+            else:
+                tabs = None
+            for tab in (tabs.tables if tabs else []):
                 table_rects.append(pymupdf.Rect(tab.bbox))
                 rows = tab.extract()
                 if not rows:
@@ -159,9 +164,11 @@ def _add_formatted_pdf_page_to_docx(
 
         added_content = True
 
-    if not added_content and fallback_image is not None:
-        _add_pil_image_to_docx(doc, fallback_image)
-        added_content = True
+    if not added_content:
+        fb = fallback_image if fallback_image is not None else (fallback_fn() if fallback_fn else None)
+        if fb is not None:
+            _add_pil_image_to_docx(doc, fb)
+            added_content = True
 
     return added_content
 
@@ -172,7 +179,7 @@ def _add_pil_image_to_docx(
     """Embed a PIL image scaled proportionally inside Word margins."""
     buf = io.BytesIO()
     rgb_img = image.convert("RGB")
-    rgb_img.save(buf, format="PNG", optimize=True)
+    rgb_img.save(buf, format="JPEG", quality=92)
     buf.seek(0)
 
     w_px, h_px = rgb_img.size
@@ -229,9 +236,11 @@ def pdf_bytes_to_docx_bytes(
                 pil_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
                 _add_pil_image_to_docx(doc, pil_img, max_width_inches=5.8, max_height_inches=7.8)
             else:
-                pix = pdf_page.get_pixmap(dpi=180, alpha=False)
-                fallback = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-                _add_formatted_pdf_page_to_docx(doc, pdf_page, fallback_image=fallback)
+                def _lazy_fallback(pg=pdf_page) -> Image.Image:
+                    pix = pg.get_pixmap(dpi=180, alpha=False)
+                    return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+
+                _add_formatted_pdf_page_to_docx(doc, pdf_page, fallback_fn=_lazy_fallback)
 
             if idx_pos < len(indices) - 1:
                 doc.add_page_break()
@@ -268,6 +277,8 @@ def workspace_pages_to_docx_bytes(
             or page_rec.transform.flip_v
             or abs(page_rec.transform.fine_angle) > 0.05
             or page_rec.transform.crop is not None
+            or page_rec.transform.page_quad is not None
+            or page_rec.transform.white_border_pct > 0
         )
 
         use_mode = mode

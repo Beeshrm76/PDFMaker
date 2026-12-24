@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import io
+import threading
+import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -40,9 +43,94 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition", "X-Download-Token"],
 )
 
+
+@app.middleware("http")
+async def _no_stale_static_cache(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if not path.startswith("/api/") and (
+        path == "/" or path.endswith((".html", ".js", ".css"))
+    ):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return response
+
 store = SessionStore(SESSIONS_DIR)
+
+# Bounded LRU cache so browsers/webviews can download exported files via direct GET attachment URL
+_DOWNLOAD_LOCK = threading.Lock()
+_DOWNLOAD_CACHE: "OrderedDict[str, Tuple[str, str, bytes]]" = OrderedDict()
+_MAX_DOWNLOAD_ITEMS = 16
+_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
+
+
+def _safe_download_filename(name: str, default_ext: str) -> str:
+    clean = Path(str(name or "").replace('"', "").replace("\r", "").replace("\n", "")).name.strip()
+    if not clean:
+        clean = f"pdfmaker_document{default_ext}"
+    if not clean.lower().endswith(default_ext.lower()):
+        clean += default_ext
+    return clean
+
+
+def _register_download(filename: str, media_type: str, data: bytes) -> str:
+    token = uuid.uuid4().hex
+    with _DOWNLOAD_LOCK:
+        _DOWNLOAD_CACHE[token] = (filename, media_type, data)
+        _DOWNLOAD_CACHE.move_to_end(token)
+        while len(_DOWNLOAD_CACHE) > _MAX_DOWNLOAD_ITEMS:
+            _DOWNLOAD_CACHE.popitem(last=False)
+        total_bytes = sum(len(item[2]) for item in _DOWNLOAD_CACHE.values())
+        while len(_DOWNLOAD_CACHE) > 1 and total_bytes > _MAX_DOWNLOAD_BYTES:
+            _, evicted = _DOWNLOAD_CACHE.popitem(last=False)
+            total_bytes -= len(evicted[2])
+    return token
+
+
+def _build_download_response(
+    raw_name: str,
+    default_ext: str,
+    media_type: str,
+    data: bytes,
+    prepare_only: bool = False,
+):
+    safe_name = _safe_download_filename(raw_name, default_ext)
+    token = _register_download(safe_name, media_type, data)
+    if prepare_only:
+        return {
+            "download_url": f"./api/downloads/{token}",
+            "filename": safe_name,
+            "size_bytes": len(data),
+        }
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "X-Download-Token": token,
+        },
+    )
+
+
+@app.get("/api/downloads/{token}")
+def fetch_cached_download(token: str):
+    """Serve recently generated exports as a standard HTTP GET attachment download."""
+    with _DOWNLOAD_LOCK:
+        entry = _DOWNLOAD_CACHE.get(token)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Download link expired. Please export again.")
+        _DOWNLOAD_CACHE.move_to_end(token)
+        filename, media_type, data = entry
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @app.get("/api/health")
@@ -137,10 +225,11 @@ def get_page_preview(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     media_type = "image/jpeg" if variant == "thumb" else "image/png"
+    # Preview URLs include a per-page version query param (?t=v), so private caching prevents redundant fetches
     return Response(
         content=data,
         media_type=media_type,
-        headers={"Cache-Control": "no-store"},
+        headers={"Cache-Control": "private, max-age=3600"},
     )
 
 
@@ -268,7 +357,11 @@ def save_annotations(session_id: str, page_id: str, req: SaveAnnotationsRequest)
 
 
 @app.post("/api/sessions/{session_id}/export/pdf")
-def export_pdf(session_id: str, req: ExportPdfRequest):
+def export_pdf(
+    session_id: str,
+    req: ExportPdfRequest,
+    prepare_only: bool = Query(False),
+):
     try:
         fname, pdf_bytes = store.export_pdf(session_id, req)
     except FileNotFoundError as exc:
@@ -276,15 +369,17 @@ def export_pdf(session_id: str, req: ExportPdfRequest):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    return Response(
-        content=pdf_bytes,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    return _build_download_response(
+        fname, ".pdf", "application/pdf", pdf_bytes, prepare_only=prepare_only
     )
 
 
 @app.post("/api/sessions/{session_id}/export/docx")
-def export_docs(session_id: str, req: ExportDocsRequest):
+def export_docs(
+    session_id: str,
+    req: ExportDocsRequest,
+    prepare_only: bool = Query(False),
+):
     try:
         fname, docx_bytes = store.export_docs(session_id, req)
     except FileNotFoundError as exc:
@@ -292,15 +387,17 @@ def export_docs(session_id: str, req: ExportDocsRequest):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    return Response(
-        content=docx_bytes,
-        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    return _build_download_response(
+        fname, ".docx", mime, docx_bytes, prepare_only=prepare_only
     )
 
 
 @app.post("/api/convert/pdf-to-docs")
-async def direct_pdf_to_docs(request: Request):
+async def direct_pdf_to_docs(
+    request: Request,
+    prepare_only: bool = Query(False),
+):
     """Direct PDF -> DOCX converter endpoint."""
     form = await request.form()
     try:
@@ -330,16 +427,17 @@ async def direct_pdf_to_docs(request: Request):
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"PDF to DOCX failed: {exc}") from exc
 
-    stem = Path(filename).stem
-    return Response(
-        content=docx_bytes,
-        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        headers={"Content-Disposition": f'attachment; filename="{stem}.docx"'},
+    mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    return _build_download_response(
+        f"{Path(filename).stem}.docx", ".docx", mime, docx_bytes, prepare_only=prepare_only
     )
 
 
 @app.post("/api/convert/docs-to-pdf")
-async def direct_docs_to_pdf(request: Request):
+async def direct_docs_to_pdf(
+    request: Request,
+    prepare_only: bool = Query(False),
+):
     """Direct DOCX / MD / TXT -> PDF converter endpoint."""
     form = await request.form()
     try:
@@ -360,11 +458,8 @@ async def direct_docs_to_pdf(request: Request):
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Document to PDF failed: {exc}") from exc
 
-    stem = Path(filename).stem
-    return Response(
-        content=pdf_bytes,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{stem}.pdf"'},
+    return _build_download_response(
+        f"{Path(filename).stem}.pdf", ".pdf", "application/pdf", pdf_bytes, prepare_only=prepare_only
     )
 
 
@@ -391,7 +486,10 @@ async def inspect_pdf_endpoint(request: Request):
 
 
 @app.post("/api/convert/combine-pdfs")
-async def combine_pdfs_endpoint(request: Request):
+async def combine_pdfs_endpoint(
+    request: Request,
+    prepare_only: bool = Query(False),
+):
     """Combine multiple PDFs (in order, with optional per-PDF page ranges & bookmarks) into one PDF."""
     import json
 
@@ -436,10 +534,8 @@ async def combine_pdfs_endpoint(request: Request):
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Combine PDFs failed: {exc}") from exc
 
-    return Response(
-        content=combined,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{out_name}"'},
+    return _build_download_response(
+        out_name, ".pdf", "application/pdf", combined, prepare_only=prepare_only
     )
 
 

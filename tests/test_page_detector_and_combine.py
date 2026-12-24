@@ -166,6 +166,85 @@ class PageDetectorAndCombineTests(unittest.TestCase):
         det = detect_page_boundary(digital)
         self.assertFalse(det["detected"])
 
+    def test_auto_detect_shadowed_page_on_light_beige_desk(self):
+        """Real-world tricky case: white sheet with shadows on light beige/gray table."""
+        w, h = 600, 450
+        y_grid, x_grid = np.mgrid[0:h, 0:w].astype(np.float32)
+        desk = np.stack(
+            [
+                np.full((h, w), 174.0),
+                np.full((h, w), 166.0),
+                np.full((h, w), 152.0),
+            ],
+            axis=-1,
+        )
+        img = Image.fromarray(desk.astype(np.uint8), mode="RGB")
+
+        sw, sh = 330, 240
+        sy_g, sx_g = np.mgrid[0:sh, 0:sw].astype(np.float32)
+        # Sheet has strong uneven shadow across right/bottom side
+        lum = 236.0 - 46.0 * (sx_g / sw)
+        sheet_arr = np.stack([lum, lum - 3.0, lum - 8.0], axis=-1)
+        sheet = Image.fromarray(np.clip(sheet_arr, 0, 255).astype(np.uint8), mode="RGB")
+        sd = ImageDraw.Draw(sheet)
+        sd.line([(30, 60), (290, 60)], fill=(25, 30, 45), width=5)
+        sd.line([(40, 140), (280, 175)], fill=(25, 30, 45), width=5)
+
+        rot_sheet = sheet.convert("RGBA").rotate(11.0, resample=Image.Resampling.BICUBIC, expand=True)
+        img.paste(
+            rot_sheet,
+            ((w - rot_sheet.width) // 2, (h - rot_sheet.height) // 2),
+            mask=rot_sheet.split()[3],
+        )
+
+        det = detect_page_boundary(img)
+        self.assertTrue(det["detected"])
+        warped = warp_page_quad_pil(img, det["quad"], edge_clean_pct=1.4)
+        cleaned = enhance_document_image(warped, PRESET_DEFAULTS["handwritten_clean"])
+        digital = add_white_border_pil(cleaned, border_pct=5.0)
+        oarr = np.asarray(digital)
+        # Outer white border + background cleaned cleanly
+        self.assertGreaterEqual(int(oarr[:6, :, :].min()), 252)
+        self.assertGreater(float(oarr.mean()), 235.0)
+        self.assertLess(int(oarr.min()), 80)
+
+    def test_keystone_trapezoid_and_bright_upper_desk(self):
+        """Ensure top corners fit tightly on keystone perspective AND brighter upper desk lighting."""
+        w, h = 600, 480
+        y_g, x_g = np.mgrid[0:h, 0:w].astype(np.float32)
+        # Desk is much brighter in upper part (L=172) and darker in lower part (L=85)
+        desk_l = 174.0 - 90.0 * (y_g / h)
+        arr = np.stack([desk_l + 8, desk_l, desk_l - 12], axis=-1)
+
+        # Draw a keystone trapezoid sheet (narrower at top, wider at bottom)
+        img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+        draw = ImageDraw.Draw(img)
+        tl = (int(0.24 * w), int(0.14 * h))
+        tr = (int(0.75 * w), int(0.15 * h))
+        br = (int(0.90 * w), int(0.88 * h))
+        bl = (int(0.10 * w), int(0.87 * h))
+        draw.polygon([tl, tr, br, bl], fill=(235, 232, 224))
+        # Dark handwriting inside sheet
+        draw.line([(int(0.32 * w), int(0.35 * h)), (int(0.68 * w), int(0.36 * h))], fill=(25, 30, 45), width=5)
+        draw.line([(int(0.22 * w), int(0.65 * h)), (int(0.76 * w), int(0.66 * h))], fill=(25, 30, 45), width=5)
+
+        det = detect_page_boundary(img)
+        self.assertTrue(det["detected"])
+        quad = np.asarray(det["quad"])
+        expected = np.array([[0.24, 0.14], [0.75, 0.15], [0.90, 0.88], [0.10, 0.87]])
+        # Specifically verify top-left and top-right corners fit tightly!
+        self.assertLess(float(np.linalg.norm(quad[0] - expected[0])), 0.045)
+        self.assertLess(float(np.linalg.norm(quad[1] - expected[1])), 0.045)
+        self.assertLess(float(np.linalg.norm(quad[2] - expected[2])), 0.045)
+        self.assertLess(float(np.linalg.norm(quad[3] - expected[3])), 0.045)
+
+        warped = warp_page_quad_pil(img, det["quad"], edge_clean_pct=1.4)
+        w_arr = np.asarray(warped)
+        # Upper row inside warped sheet must NOT contain the warm desk background (R - B > 16 and R < 200)
+        upper_band = w_arr[:20, :, :]
+        desk_leak = np.sum((upper_band[..., 0] < 205) & (upper_band[..., 0].astype(int) - upper_band[..., 2].astype(int) > 14))
+        self.assertEqual(int(desk_leak), 0)
+
     def test_api_auto_detect_and_rotate_keeps_digital_page(self):
         photo, _ = _make_tilted_page_on_wooden_desk()
         buf = io.BytesIO()
@@ -260,6 +339,53 @@ class PageDetectorAndCombineTests(unittest.TestCase):
                     [1, "Gamma", 5],
                 ],
             )
+
+    def test_apply_same_boundary_to_all_pages(self):
+        photo, _ = _make_tilted_page_on_wooden_desk()
+        buf = io.BytesIO()
+        photo.save(buf, format="PNG")
+
+        sess = requests.post(f"{self.base_url}/api/sessions", timeout=10).json()
+        sid = sess["session_id"]
+        files = [
+            ("files", (f"page_{i}.png", buf.getvalue(), "image/png"))
+            for i in range(3)
+        ]
+        up = requests.post(
+            f"{self.base_url}/api/sessions/{sid}/upload",
+            files=files,
+            timeout=15,
+        ).json()
+        pages = up["session"]["pages"]
+        self.assertEqual(len(pages), 3)
+
+        shared_quad = [[0.14, 0.12], [0.86, 0.13], [0.88, 0.87], [0.12, 0.86]]
+        res = requests.post(
+            f"{self.base_url}/api/sessions/{sid}/transform",
+            json={
+                "scope": "all",
+                "action": "set_page_quad",
+                "page_quad": shared_quad,
+                "white_border_pct": 6.5,
+                "edge_clean_pct": 1.4,
+            },
+            timeout=10,
+        )
+        self.assertEqual(res.status_code, 200, res.text)
+        updated = res.json()["session"]["pages"]
+        for pg in updated:
+            self.assertEqual(pg["transform"]["page_quad"], shared_quad)
+            self.assertEqual(pg["transform"]["white_border_pct"], 6.5)
+            self.assertEqual(pg["transform"]["edge_clean_pct"], 1.4)
+
+        # Rotating page 0 must NOT mutate page 1's cloned quad
+        rot = requests.post(
+            f"{self.base_url}/api/sessions/{sid}/transform",
+            json={"scope": "individual", "page_id": pages[0]["id"], "action": "rotate_cw"},
+            timeout=10,
+        ).json()
+        self.assertNotEqual(rot["session"]["pages"][0]["transform"]["page_quad"], shared_quad)
+        self.assertEqual(rot["session"]["pages"][1]["transform"]["page_quad"], shared_quad)
 
 
 if __name__ == "__main__":

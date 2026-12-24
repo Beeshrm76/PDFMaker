@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import shutil
@@ -36,7 +38,7 @@ from app.pdf_engine import (
     render_page_base_pil,
 )
 
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".bmp", ".tif", ".tiff", ".gif"}
 DOC_EXTS = {".docx", ".txt", ".md", ".markdown", ".csv", ".log"}
 
 
@@ -52,6 +54,10 @@ class SessionStore:
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self._locks: Dict[str, threading.RLock] = {}
         self._global_lock = threading.Lock()
+        self._session_cache: Dict[str, SessionState] = {}
+        self._preview_cache: OrderedDict[tuple, bytes] = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self._max_cache_items = 200
 
     def _lock_for(self, session_id: str) -> threading.RLock:
         with self._global_lock:
@@ -79,20 +85,27 @@ class SessionStore:
 
     def get_session(self, session_id: str) -> SessionState:
         with self._lock_for(session_id):
+            cached = self._session_cache.get(session_id)
+            if cached is not None:
+                return cached.model_copy(deep=True)
             path = self._state_path(session_id)
             if not path.exists():
                 raise FileNotFoundError(f"Session '{session_id}' not found.")
             data = json.loads(path.read_text(encoding="utf-8"))
-            return SessionState.model_validate(data)
+            state = SessionState.model_validate(data)
+            self._session_cache[session_id] = state
+            return state.model_copy(deep=True)
 
     def _save_state(self, state: SessionState) -> None:
         state.updated_at = _now_iso()
+        self._session_cache[state.session_id] = state
         path = self._state_path(state.session_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(state.model_dump_json(indent=2), encoding="utf-8")
 
     def delete_session(self, session_id: str) -> None:
         with self._lock_for(session_id):
+            self._session_cache.pop(session_id, None)
             sdir = self.session_dir(session_id)
             if sdir.exists():
                 shutil.rmtree(sdir, ignore_errors=True)
@@ -287,7 +300,11 @@ class SessionStore:
                 elif req.action == "set_crop":
                     t.crop = req.crop
                 elif req.action == "set_page_quad":
-                    t.page_quad = req.page_quad
+                    t.page_quad = (
+                        [[float(pt[0]), float(pt[1])] for pt in req.page_quad]
+                        if req.page_quad is not None
+                        else None
+                    )
                     if req.white_border_pct is not None:
                         t.white_border_pct = req.white_border_pct
                     if req.edge_clean_pct is not None:
@@ -311,8 +328,8 @@ class SessionStore:
         oriented = render_page_base_pil(
             sdir,
             page,
-            dpi=120,
-            max_dim=800,
+            dpi=96,
+            max_dim=480,
             apply_filter=False,
             include_quad=False,
             include_border=False,
@@ -322,29 +339,45 @@ class SessionStore:
     def auto_detect_pages(
         self, session_id: str, req: AutoDetectPageRequest
     ) -> Tuple[SessionState, List[dict]]:
+        # Read snapshot without holding the lock during CPU-heavy detection
+        snapshot = self.get_session(session_id)
+        sdir = self.session_dir(session_id)
+        indices = resolve_scope_indices(req, snapshot.pages)
+        results: List[dict] = []
+
+        def _detect_one(idx: int) -> Tuple[int, str, dict]:
+            page = snapshot.pages[idx]
+            det = {"quad": None, "detected": False, "confidence": 0.0}
+            if req.apply_boundary:
+                oriented = render_page_base_pil(
+                    sdir,
+                    page,
+                    dpi=96,
+                    max_dim=440,
+                    apply_filter=False,
+                    include_quad=False,
+                    include_border=False,
+                )
+                det = detect_page_boundary(oriented)
+            return idx, page.id, det
+
+        if len(indices) > 1 and req.apply_boundary:
+            with ThreadPoolExecutor(max_workers=min(4, len(indices))) as pool:
+                computed = list(pool.map(_detect_one, indices))
+        else:
+            computed = [_detect_one(idx) for idx in indices]
+
+        det_by_id = {pid: (idx, det) for idx, pid, det in computed}
+
         with self._lock_for(session_id):
             state = self.get_session(session_id)
-            sdir = self.session_dir(session_id)
-            indices = resolve_scope_indices(req, state.pages)
-            results: List[dict] = []
-
-            for idx in indices:
-                page = state.pages[idx]
-                det = {"quad": None, "detected": False, "confidence": 0.0}
-                if req.apply_boundary:
-                    oriented = render_page_base_pil(
-                        sdir,
-                        page,
-                        dpi=120,
-                        max_dim=800,
-                        apply_filter=False,
-                        include_quad=False,
-                        include_border=False,
-                    )
-                    det = detect_page_boundary(oriented)
-                    if det["detected"]:
-                        page.transform.page_quad = det["quad"]
-                        page.transform.edge_clean_pct = req.edge_clean_pct
+            for idx, page in enumerate(state.pages):
+                if page.id not in det_by_id:
+                    continue
+                _, det = det_by_id[page.id]
+                if req.apply_boundary and det["detected"]:
+                    page.transform.page_quad = det["quad"]
+                    page.transform.edge_clean_pct = req.edge_clean_pct
                 page.transform.white_border_pct = req.white_border_pct
                 if req.auto_clean_paper and page.filter.preset == "none":
                     page.filter = PRESET_DEFAULTS["handwritten_clean"].model_copy(deep=True)
@@ -357,7 +390,6 @@ class SessionStore:
                         "quad": det["quad"],
                     }
                 )
-
             self._save_state(state)
             return state, results
 
@@ -391,6 +423,16 @@ class SessionStore:
             raise ValueError(f"Page '{page_id}' not found.")
         return page
 
+    def _page_cache_sig(self, page: PageRecord) -> str:
+        return json.dumps(
+            {
+                "t": page.transform.model_dump(),
+                "f": page.filter.model_dump(),
+                "a": [a.model_dump() for a in page.annotations],
+            },
+            sort_keys=True,
+        )
+
     def render_page_bytes(
         self,
         session_id: str,
@@ -404,20 +446,37 @@ class SessionStore:
         page = next((p for p in state.pages if p.id == page_id), None)
         if page is None:
             raise ValueError(f"Page '{page_id}' not found.")
+
+        cache_key = None
+        if override_filter is None:
+            cache_key = (
+                session_id,
+                page_id,
+                variant,
+                include_annotations,
+                max_dim,
+                self._page_cache_sig(page),
+            )
+            with self._cache_lock:
+                cached = self._preview_cache.get(cache_key)
+                if cached is not None:
+                    self._preview_cache.move_to_end(cache_key)
+                    return cached
+
         sdir = self.session_dir(session_id)
 
         if variant == "thumb":
-            target_dim = max_dim or 320
-            dpi = 84
+            target_dim = max_dim or 240
+            dpi = 72
         elif variant == "original":
-            target_dim = max_dim or 1400
-            dpi = 150
+            target_dim = max_dim or 1300
+            dpi = 140
         elif variant == "raw_oriented":
-            target_dim = max_dim or 1400
-            dpi = 150
+            target_dim = max_dim or 1300
+            dpi = 140
         else:
-            target_dim = max_dim or 1450
-            dpi = 155
+            target_dim = max_dim or 1350
+            dpi = 145
 
         is_raw_oriented = variant == "raw_oriented"
         apply_f = variant not in ("original", "raw_oriented") and override_filter is None
@@ -438,10 +497,20 @@ class SessionStore:
 
         buf = io.BytesIO()
         if variant == "thumb":
-            img.save(buf, format="JPEG", quality=82)
+            img.save(buf, format="JPEG", quality=80)
         else:
-            img.save(buf, format="PNG")
-        return buf.getvalue()
+            # compress_level=1 is ~4-5x faster than default zlib level 6 for interactive previews
+            img.save(buf, format="PNG", compress_level=1)
+        data = buf.getvalue()
+
+        if cache_key is not None:
+            with self._cache_lock:
+                self._preview_cache[cache_key] = data
+                self._preview_cache.move_to_end(cache_key)
+                while len(self._preview_cache) > self._max_cache_items:
+                    self._preview_cache.popitem(last=False)
+
+        return data
 
     def get_native_text_blocks(self, session_id: str, page_id: str) -> List[dict]:
         page = self.get_page(session_id, page_id)
@@ -469,16 +538,24 @@ class SessionStore:
             raise ValueError("No pages selected to export.")
         sdir = self.session_dir(session_id)
 
+        def _render_doc_page(pg: PageRecord) -> Image.Image:
+            img = render_page_base_pil(
+                sdir, pg, dpi=180, max_dim=2100, apply_filter=True
+            )
+            if pg.annotations:
+                img = draw_annotations_pil(img, pg.annotations)
+            return img
+
+        if len(selected_pages) > 1:
+            with ThreadPoolExecutor(max_workers=min(6, len(selected_pages))) as pool:
+                rendered_list = list(pool.map(_render_doc_page, selected_pages))
+        else:
+            rendered_list = [_render_doc_page(selected_pages[0])]
+
         open_docs: Dict[str, pymupdf.Document] = {}
         tuples = []
         try:
-            for page in selected_pages:
-                rendered = render_page_base_pil(
-                    sdir, page, dpi=180, max_dim=None, apply_filter=True
-                )
-                if page.annotations:
-                    rendered = draw_annotations_pil(rendered, page.annotations)
-
+            for page, rendered in zip(selected_pages, rendered_list):
                 native_page = None
                 if page.source_type == "pdf":
                     if page.source_file_rel not in open_docs:

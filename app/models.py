@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 FilterPreset = Literal[
     "none",
+    "omnifix",
     "handwritten_clean",
     "handwritten_bw",
     "bleed_through_killer",
@@ -148,7 +149,7 @@ class ApplyTransformRequest(ScopeSpec):
 class AutoDetectPageRequest(ScopeSpec):
     apply_boundary: bool = True
     white_border_pct: float = Field(default=5.0, ge=0.0, le=20.0)
-    edge_clean_pct: float = Field(default=0.8, ge=0.0, le=5.0)
+    edge_clean_pct: float = Field(default=1.4, ge=0.0, le=5.0)
     auto_clean_paper: bool = True
 
 

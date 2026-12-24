@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PDFMaker Studio</title>
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
-  <link rel="stylesheet" href="./css/styles.css" />
+  <link rel="stylesheet" href="./css/styles.css?v=20261224c" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -58,9 +58,9 @@
           </svg>
           <span>Upload</span>
         </label>
-        <input id="file-input-main" type="file" multiple accept="image/*,.pdf,.docx,.txt,.md,.markdown" hidden />
+        <input id="file-input-main" class="sr-only-input" type="file" multiple accept="image/*,.pdf,.docx,.txt,.md,.markdown" />
 
-        <button id="btn-open-export-docx" class="btn btn-grad-emerald" type="button" disabled title="Convert workspace to Word (.docx)">
+        <button id="btn-open-export-docx" class="btn btn-grad-emerald" type="button" disabled title="Convert workspace to Word (.docx) — Shortcut: Ctrl+Shift+S">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
             <polyline points="14 2 14 8 20 8"/>
@@ -69,7 +69,15 @@
           <span>Docs</span>
         </button>
 
-        <button id="btn-open-export-pdf" class="btn btn-grad-coral" type="button" disabled title="Export PDF">
+        <button id="btn-quick-download-pdf" class="btn btn-grad-sky" type="button" disabled title="Quick Browser Download PDF (Shortcut: Ctrl+S)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+          </svg>
+          <span>Quick Save</span>
+          <kbd class="kbd-hint">Ctrl+S</kbd>
+        </button>
+
+        <button id="btn-open-export-pdf" class="btn btn-grad-coral" type="button" disabled title="Export PDF with custom settings (size, DPI, margins, watermark)">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
             <polyline points="7 10 12 15 17 10"/>
@@ -83,14 +91,35 @@
             <path d="M12 5v14M5 12h14"/>
           </svg>
         </button>
+
+        <button id="btn-fullscreen-top" class="btn-icon-round btn-tint-cyan" type="button" title="Toggle Full Screen" aria-label="Toggle Full Screen">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>
+          </svg>
+        </button>
       </div>
     </header>
 
     <!-- Main Studio View -->
     <main id="view-studio" class="studio-grid">
       <!-- Left Sidebar: Pages Organizer -->
-      <aside class="sidebar-left">
-        <div id="dropzone-left" class="dropzone-box">
+      <aside id="sidebar-left" class="sidebar-left">
+        <div class="sidebar-head">
+          <span class="section-label">Pages</span>
+          <button id="btn-toggle-left" class="collapse-btn" type="button" title="Minimize Pages Panel" aria-label="Minimize Pages Panel">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="15 18 9 12 15 6"/></svg>
+          </button>
+        </div>
+
+        <div id="left-rail" class="collapsed-rail hidden">
+          <button id="btn-expand-left" class="collapse-btn" type="button" title="Expand Pages Panel" aria-label="Expand Pages Panel">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 18 15 12 9 6"/></svg>
+          </button>
+          <span class="rail-label">PAGES</span>
+        </div>
+
+        <div id="left-body" class="sidebar-body">
+          <div id="dropzone-left" class="dropzone-box">
           <div class="dropzone-icon">
             <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
@@ -135,20 +164,23 @@
         <div id="pages-list" class="pages-list">
           <div class="empty-state-small">Drop images, PDFs, or Word files to start.</div>
         </div>
+        </div>
       </aside>
 
       <!-- Center: Icon-Driven Spacious Toolbar + Interactive Canvas -->
-      <section class="editor-stage">
-        <div class="editor-toolbar">
+      <section id="editor-stage" class="editor-stage">
+        <div id="editor-toolbar" class="editor-toolbar">
+          <div class="toolbar-items">
           <!-- Transform Group -->
           <div class="tool-group">
-            <select id="transform-scope" class="compact-select" title="Apply rotation/flip scope">
-              <option value="individual">Page</option>
-              <option value="selected">Selected</option>
-              <option value="range">Range</option>
-              <option value="all">All</option>
+            <span class="scope-chip-label" title="Rotation &amp; flip target pages">Rotate</span>
+            <select id="transform-scope" class="compact-select" title="Choose pages for rotation, flip, crop &amp; straighten">
+              <option value="individual">Current Page</option>
+              <option value="selected">Selected Pages</option>
+              <option value="range">Certain Range</option>
+              <option value="all">All Pages</option>
             </select>
-            <input id="transform-range-input" class="compact-range hidden" type="text" placeholder="1-3, 5" />
+            <input id="transform-range-input" class="compact-range hidden" type="text" placeholder="1-3, 5, odd" title="Enter pages to rotate or flip (e.g. 1-3, 5, odd)" />
 
             <button class="tool-icon-btn tone-cyan" data-transform="rotate_ccw" title="Rotate 90° Left" aria-label="Rotate 90° Left">
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
@@ -184,6 +216,9 @@
           <div class="tool-group tool-palette">
             <button class="tool-btn tone-blue active" data-tool="select" title="Select / Move / Resize" aria-label="Select">
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l7.07 16.97 2.51-7.39 7.39-2.51L3 3z"/></svg>
+            </button>
+            <button class="tool-btn tone-teal" data-tool="pan" title="Hand Pan / Scroll Page" aria-label="Pan">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-4 0v4"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M6 14v-1a2 2 0 0 0-4 0v3a6 6 0 0 0 6 6h4a6 6 0 0 0 6-6v-5a2 2 0 0 0-4 0"/></svg>
             </button>
             <button class="tool-btn tone-indigo" data-tool="text" title="Add Text Box" aria-label="Add Text Box">
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
@@ -250,6 +285,10 @@
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
             </button>
           </div>
+          </div>
+          <button id="btn-toggle-toolbar" class="collapse-btn toolbar-collapse-btn" type="button" title="Minimize Top Toolbar" aria-label="Minimize Top Toolbar">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="18 15 12 9 6 15"/></svg>
+          </button>
         </div>
 
         <!-- Crop Confirm Bar -->
@@ -262,9 +301,13 @@
 
         <!-- 4-Corner Page Boundary Confirm Bar -->
         <div id="quad-bar" class="crop-bar hidden">
-          <span>Drag the 4 corners to remove background and flatten into a digital page:</span>
+          <span>Drag corners, edge lines, or box to set boundary:</span>
           <button id="btn-quad-autodetect" class="btn-pill btn-tint-cyan" type="button">Re-Detect</button>
+          <button id="btn-quad-rectify" class="btn-pill btn-tint-teal" type="button" title="Snap boundary edges to a straight rectangle">Straight Box</button>
           <button id="btn-quad-apply" class="btn btn-grad-violet btn-sm" type="button">Apply Boundary</button>
+          <input id="quad-range-input" class="compact-range" type="text" placeholder="Range: 1-5, 8" title="Enter page range to apply this boundary to" />
+          <button id="btn-quad-apply-range" class="btn btn-grad-indigo btn-sm" type="button" title="Apply these same 4 corners &amp; white border to entered page range">Same to Range</button>
+          <button id="btn-quad-apply-all" class="btn btn-grad-sky btn-sm" type="button" title="Apply these same 4 corners &amp; white border to all pages">Apply Same to All</button>
           <button id="btn-quad-clear" class="btn-pill btn-tint-amber" type="button">Remove</button>
           <button id="btn-quad-cancel" class="btn-pill btn-tint-slate" type="button">Cancel</button>
         </div>
@@ -331,22 +374,43 @@
             <button id="btn-zoom-in" class="tool-icon-btn tone-slate sm" type="button" title="Zoom In" aria-label="Zoom In">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
             </button>
-            <button id="btn-zoom-fit" class="tool-icon-btn tone-cyan sm" type="button" title="Fit to Screen" aria-label="Fit to Screen">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+            <button id="btn-zoom-fit" class="btn-pill btn-tint-blue" type="button" title="Fit Whole Page in View" aria-label="Fit Whole Page">
+              <span>Fit</span>
+            </button>
+            <button id="btn-zoom-actual" class="btn-pill btn-tint-slate" type="button" title="100% Full Size Scrollable View" aria-label="Full Size">
+              <span>1:1</span>
+            </button>
+            <button id="btn-fullscreen" class="tool-icon-btn tone-cyan sm" type="button" title="Toggle Full Screen" aria-label="Toggle Full Screen">
+              <svg id="icon-fs-enter" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+              <svg id="icon-fs-exit" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg>
             </button>
           </div>
         </div>
       </section>
 
       <!-- Right Sidebar: Digital Page Scanner + Handwritten Note Enhancer -->
-      <aside class="sidebar-right">
+      <aside id="sidebar-right" class="sidebar-right">
         <div class="panel-header">
-          <div class="panel-title-row">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#a78bfa" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.912 5.813a2 2 0 0 0 1.275 1.275L21 12l-5.813 1.912a2 2 0 0 0-1.275 1.275L12 21l-1.912-5.813a2 2 0 0 0-1.275-1.275L3 12l5.813-1.912a2 2 0 0 0 1.275-1.275L12 3z"/></svg>
-            <h3>Digital Page &amp; Enhancer</h3>
+          <div class="panel-header-top">
+            <div class="panel-title-row">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#a78bfa" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.912 5.813a2 2 0 0 0 1.275 1.275L21 12l-5.813 1.912a2 2 0 0 0-1.275 1.275L12 21l-1.912-5.813a2 2 0 0 0-1.275-1.275L3 12l5.813-1.912a2 2 0 0 0 1.275-1.275L12 3z"/></svg>
+              <h3>Digital Page &amp; Enhancer</h3>
+            </div>
+            <button id="btn-toggle-right" class="collapse-btn" type="button" title="Minimize Toolbox" aria-label="Minimize Toolbox">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 18 15 12 9 6"/></svg>
+            </button>
           </div>
           <span class="panel-sub">Page boundary, white border &amp; noise removal</span>
         </div>
+
+        <div id="right-rail" class="collapsed-rail hidden">
+          <button id="btn-expand-right" class="collapse-btn" type="button" title="Expand Toolbox" aria-label="Expand Toolbox">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="15 18 9 12 15 6"/></svg>
+          </button>
+          <span class="rail-label">TOOLBOX</span>
+        </div>
+
+        <div id="right-body" class="sidebar-body">
 
         <div class="panel-section">
           <label class="section-label">Auto Page Boundary &amp; White Border</label>
@@ -379,11 +443,26 @@
               <span>Reset Scan</span>
             </button>
           </div>
+          <button id="btn-apply-boundary-all" class="btn btn-grad-sky full-width" type="button" disabled title="Copy current page's 4-corner boundary &amp; white border to all pages">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/><path d="M13 13h5v5h-5z"/></svg>
+            <span>Apply Same Boundary to All</span>
+          </button>
+          <div class="range-select-row">
+            <input id="input-boundary-range" type="text" placeholder="Range: 1-5, 8, odd" title="Page range to apply current boundary to" />
+            <button id="btn-apply-boundary-range" class="btn-pill btn-tint-blue" type="button" disabled title="Apply same boundary &amp; white border to entered page range">
+              <span>Same to Range</span>
+            </button>
+          </div>
         </div>
 
         <div class="panel-section">
           <label class="section-label">Handwritten Enhancement Preset</label>
           <div id="preset-cards" class="preset-grid">
+            <button class="preset-card tone-emerald featured" data-preset="omnifix" type="button" title="CamScanner OmniFix style: preserves crisp letters and removes shadows, stains & background noise">
+              <span class="preset-dot"></span>
+              <span class="preset-name">OmniFix Clear</span>
+              <span class="preset-desc">Preserves letters only — removes shadows, stains &amp; noise</span>
+            </button>
             <button class="preset-card tone-slate active" data-preset="none" type="button">
               <span class="preset-dot"></span>
               <span class="preset-name">Original</span>
@@ -512,6 +591,26 @@
               <span>Reset Filter on Scope</span>
             </button>
           </div>
+          <div class="scoped-rotate-section">
+            <span class="section-label">Rotate / Flip Scope</span>
+            <div class="pages-toolbar-row">
+              <button class="btn-pill btn-tint-cyan" data-scoped-transform="rotate_ccw" type="button" disabled title="Rotate pages in Apply Scope 90° Left">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+                <span>90&deg; L</span>
+              </button>
+              <button class="btn-pill btn-tint-cyan" data-scoped-transform="rotate_cw" type="button" disabled title="Rotate pages in Apply Scope 90° Right">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+                <span>90&deg; R</span>
+              </button>
+              <button class="btn-pill btn-tint-blue" data-scoped-transform="rotate_180" type="button" disabled title="Rotate pages in Apply Scope 180°">
+                <span>180&deg;</span>
+              </button>
+              <button class="btn-pill btn-tint-teal" data-scoped-transform="flip_h" type="button" disabled title="Flip pages in Apply Scope Horizontally">
+                <span>Flip H</span>
+              </button>
+            </div>
+          </div>
+        </div>
         </div>
       </aside>
     </main>
@@ -530,7 +629,7 @@
             </div>
             <div class="dropzone-title">+ Add PDF Files to Combine (No Limit)</div>
             <div class="dropzone-hint">Click or drop multiple .pdf files here</div>
-            <input id="combine-file-input" type="file" accept=".pdf" multiple hidden />
+            <input id="combine-file-input" class="sr-only-input" type="file" accept=".pdf" multiple />
           </div>
 
           <div id="combine-list" class="combine-list">
@@ -677,6 +776,7 @@
         </label>
       </div>
       <div class="modal-footer">
+        <span class="modal-shortcut-tip">Shortcut: <kbd class="kbd-hint">Ctrl+S</kbd> PDF &bull; <kbd class="kbd-hint">Ctrl+Shift+S</kbd> Docs</span>
         <button class="btn btn-tint-slate" data-close="modal-export-pdf" type="button">Cancel</button>
         <button id="btn-confirm-export-pdf" class="btn btn-grad-coral" type="button">Download PDF</button>
       </div>
@@ -732,6 +832,6 @@
   <!-- Local vendored PDF & ZIP libraries for offline / GitHub Pages support -->
   <script src="./vendor/pdf-lib.min.js"></script>
   <script src="./vendor/jszip.min.js"></script>
-  <script type="module" src="./js/app.js"></script>
+  <script type="module" src="./js/app.js?v=20261224c"></script>
 </body>
 </html>

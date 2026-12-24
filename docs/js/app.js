@@ -1,8 +1,8 @@
 /** Main application controller for PDFMaker Studio (supports both Python server & GitHub Pages browser mode). */
 
-import { api, triggerDownload } from "./api.js";
-import { CanvasEditor } from "./canvasEditor.js";
-import { WorkspaceState, parsePageRangeClient } from "./state.js";
+import { api, triggerDownload } from "./api.js?v=20261224c";
+import { CanvasEditor } from "./canvasEditor.js?v=20261224c";
+import { WorkspaceState, parsePageRangeClient, resolveScopePageIds } from "./state.js?v=20261224c";
 
 const state = new WorkspaceState();
 const el = (id) => document.getElementById(id);
@@ -13,17 +13,41 @@ let livePreviewTimer = null;
 let livePreviewObjectUrl = null;
 let splitRatio = 0.5;
 let dragSourcePageId = null;
+let activeBatchToken = 0;
 const combineQueue = []; // [{ id, file, pageCount, range }]
 
 const ICON_DUP = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
 const ICON_DEL = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>`;
 
-function showToast(msg, kind = "info") {
+function showToast(msg, kind = "info", linkHref = null, downloadName = null) {
   const toast = el("toast");
-  toast.textContent = msg;
+  toast.innerHTML = "";
+  toast.appendChild(document.createTextNode(msg));
+  if (linkHref) {
+    const a = document.createElement("a");
+    a.className = "toast-link";
+    a.href = linkHref;
+    if (downloadName) a.download = downloadName;
+    a.rel = "noopener";
+    a.textContent = "Save file";
+    toast.appendChild(a);
+  }
   toast.className = `toast ${kind}`;
   clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => toast.classList.add("hidden"), 3400);
+  showToast._t = setTimeout(() => toast.classList.add("hidden"), linkHref ? 10000 : 3400);
+}
+
+async function withButtonBusy(btn, busyLabel, fn) {
+  if (!btn || btn.disabled) return;
+  const origHtml = btn.innerHTML;
+  btn.disabled = true;
+  btn.textContent = busyLabel;
+  try {
+    return await fn();
+  } finally {
+    btn.innerHTML = origHtml;
+    btn.disabled = false;
+  }
 }
 
 function getFilterControlsValue() {
@@ -69,6 +93,7 @@ function updateButtonsState() {
   el("page-count-badge").textContent = String(state.pages.length);
   el("selected-count-label").textContent = String(state.selectedPageIds.size);
   el("btn-open-export-pdf").disabled = !hasPages;
+  el("btn-quick-download-pdf").disabled = !hasPages;
   el("btn-open-export-docx").disabled = !hasPages;
   el("btn-apply-filter").disabled = !hasPages;
   el("btn-reset-filter").disabled = !hasPages;
@@ -76,6 +101,11 @@ function updateButtonsState() {
   el("btn-adjust-corners").disabled = !hasPages;
   el("btn-apply-border-only").disabled = !hasPages;
   el("btn-clear-boundary").disabled = !hasPages;
+  el("btn-apply-boundary-all").disabled = !hasPages;
+  el("btn-apply-boundary-range").disabled = !hasPages;
+  document.querySelectorAll("[data-scoped-transform]").forEach((b) => {
+    b.disabled = !hasPages;
+  });
   el("btn-delete-selected").disabled = state.selectedPageIds.size === 0;
 
   el("canvas-empty").classList.toggle("hidden", hasPages);
@@ -111,6 +141,57 @@ function validateFilterRangePreview() {
   }
 }
 
+function populatePageBadges(badges, page) {
+  badges.innerHTML = "";
+  if (page.filter.preset !== "none") {
+    const b = document.createElement("span");
+    b.className = "tag-mini filter";
+    b.textContent = page.filter.preset.replace(/_/g, " ");
+    badges.appendChild(b);
+  }
+  if (page.annotations.length > 0) {
+    const b = document.createElement("span");
+    b.className = "tag-mini edit";
+    b.textContent = `${page.annotations.length} edits`;
+    badges.appendChild(b);
+  }
+  if (
+    page.transform.rotation ||
+    page.transform.flip_h ||
+    page.transform.flip_v ||
+    page.transform.crop ||
+    page.transform.page_quad ||
+    page.transform.white_border_pct
+  ) {
+    const b = document.createElement("span");
+    b.className = "tag-mini";
+    b.textContent = `${page.transform.rotation}°${page.transform.flip_h ? " ⇄" : ""}${page.transform.flip_v ? " ⇅" : ""}${page.transform.page_quad ? " ▭" : ""}${page.transform.white_border_pct ? " □" : ""}${page.transform.crop ? " ✂" : ""}`;
+    badges.appendChild(b);
+  }
+}
+
+function refreshPageCards(pageIds) {
+  const idSet = new Set(pageIds || []);
+  if (!idSet.size) return;
+  for (const pid of idSet) {
+    const page = state.pages.find((p) => p.id === pid);
+    if (!page) continue;
+    const card = document.querySelector(`.page-card[data-page-id="${pid}"]`);
+    if (!card) continue;
+    const badges = card.querySelector(".page-badges");
+    if (badges) populatePageBadges(badges, page);
+    const img = card.querySelector(".page-thumb-wrap img");
+    if (img) {
+      img.loading = "eager";
+      api
+        .resolvePreviewSrc(state.session.session_id, page.id, "thumb", true, state.getPageVersion(page.id))
+        .then((src) => { img.src = src; })
+        .catch(() => {});
+    }
+  }
+  updateButtonsState();
+}
+
 function renderPageList() {
   const listEl = el("pages-list");
   listEl.innerHTML = "";
@@ -139,10 +220,11 @@ function renderPageList() {
     const thumbWrap = document.createElement("div");
     thumbWrap.className = "page-thumb-wrap";
     const img = document.createElement("img");
-    img.loading = "lazy";
+    img.loading = idx < 16 ? "eager" : "lazy";
+    img.decoding = "async";
     img.alt = `Page ${idx + 1}`;
     api
-      .resolvePreviewSrc(state.session.session_id, page.id, "thumb", true, state.cacheBust)
+      .resolvePreviewSrc(state.session.session_id, page.id, "thumb", true, state.getPageVersion(page.id))
       .then((src) => {
         img.src = src;
       })
@@ -165,31 +247,7 @@ function renderPageList() {
 
     const badges = document.createElement("div");
     badges.className = "page-badges";
-    if (page.filter.preset !== "none") {
-      const b = document.createElement("span");
-      b.className = "tag-mini filter";
-      b.textContent = page.filter.preset.replace(/_/g, " ");
-      badges.appendChild(b);
-    }
-    if (page.annotations.length > 0) {
-      const b = document.createElement("span");
-      b.className = "tag-mini edit";
-      b.textContent = `${page.annotations.length} edits`;
-      badges.appendChild(b);
-    }
-    if (
-      page.transform.rotation ||
-      page.transform.flip_h ||
-      page.transform.flip_v ||
-      page.transform.crop ||
-      page.transform.page_quad ||
-      page.transform.white_border_pct
-    ) {
-      const b = document.createElement("span");
-      b.className = "tag-mini";
-      b.textContent = `${page.transform.rotation}°${page.transform.flip_h ? " ⇄" : ""}${page.transform.flip_v ? " ⇅" : ""}${page.transform.page_quad ? " ▭" : ""}${page.transform.white_border_pct ? " □" : ""}${page.transform.crop ? " ✂" : ""}`;
-      badges.appendChild(b);
-    }
+    populatePageBadges(badges, page);
 
     const actions = document.createElement("div");
     actions.className = "page-card-actions";
@@ -236,7 +294,8 @@ function renderPageList() {
         el("btn-toggle-crop").classList.remove("active");
       }
       state.activePageId = page.id;
-      renderPageList();
+      document.querySelectorAll(".page-card.active").forEach((c) => c.classList.remove("active"));
+      card.classList.add("active");
       loadActivePageIntoStage();
     });
 
@@ -274,18 +333,20 @@ function applyStageDimensions() {
   if (!img.naturalWidth || !img.naturalHeight) return;
 
   const viewport = el("canvas-viewport");
-  const maxW = Math.max(240, viewport.clientWidth - 72);
-  const maxH = Math.max(240, viewport.clientHeight - 72);
+  const maxW = Math.max(240, viewport.clientWidth - 52);
+  const maxH = Math.max(240, viewport.clientHeight - 52);
   const fitScale = Math.min(maxW / img.naturalWidth, maxH / img.naturalHeight, 1.0);
   state.fitZoom = fitScale;
 
-  const w = Math.round(img.naturalWidth * fitScale * state.zoom);
-  const h = Math.round(img.naturalHeight * fitScale * state.zoom);
+  const scale = state.actualSize ? 1.0 : fitScale * state.zoom;
+  const w = Math.max(40, Math.round(img.naturalWidth * scale));
+  const h = Math.max(40, Math.round(img.naturalHeight * scale));
   const frame = el("canvas-frame");
   frame.style.width = `${w}px`;
   frame.style.height = `${h}px`;
   editor.resize(w, h);
-  el("zoom-label").textContent = `${Math.round(state.zoom * 100)}%`;
+  const pct = state.actualSize ? Math.round((1.0 / Math.max(0.05, fitScale)) * 100) : Math.round(state.zoom * 100);
+  el("zoom-label").textContent = `${pct}%`;
   updateSplitOverlay();
 }
 
@@ -298,6 +359,24 @@ function updateSplitOverlay() {
     el("split-original-layer").style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
     el("split-divider").style.left = `${pct}%`;
   }
+}
+
+async function loadOriginalCompareImage(page) {
+  if (!page) return;
+  const origImg = el("page-orig-img");
+  const ver = state.getPageVersion(page.id);
+  const origUrl = await api.resolvePreviewSrc(state.session.session_id, page.id, "original", false, ver);
+  origImg.src = origUrl;
+}
+
+function applyInstantTransformCssPreview(action) {
+  const bgImg = el("page-bg-img");
+  if (!bgImg || !bgImg.src) return;
+  if (action === "flip_h") bgImg.style.transform = "scaleX(-1)";
+  else if (action === "flip_v") bgImg.style.transform = "scaleY(-1)";
+  else if (action === "rotate_180") bgImg.style.transform = "rotate(180deg)";
+  else if (action === "rotate_cw") bgImg.style.transform = "rotate(90deg)";
+  else if (action === "rotate_ccw") bgImg.style.transform = "rotate(-90deg)";
 }
 
 async function loadActivePageIntoStage() {
@@ -320,17 +399,19 @@ async function loadActivePageIntoStage() {
   el("page-status-info").textContent = `Page ${idx + 1} / ${state.pages.length} • ${page.source_filename} • ${page.orig_width}×${page.orig_height}`;
 
   const bgImg = el("page-bg-img");
-  const origImg = el("page-orig-img");
   const variant = editor.quadMode ? "raw_oriented" : "editor";
+  const ver = state.getPageVersion(page.id);
+  const editorUrl = await api.resolvePreviewSrc(state.session.session_id, page.id, variant, false, ver);
 
-  const [editorUrl, origUrl] = await Promise.all([
-    api.resolvePreviewSrc(state.session.session_id, page.id, variant, false, state.cacheBust),
-    api.resolvePreviewSrc(state.session.session_id, page.id, "original", false, state.cacheBust),
-  ]);
-
-  bgImg.onload = () => applyStageDimensions();
+  bgImg.onload = () => {
+    bgImg.style.transform = "";
+    applyStageDimensions();
+  };
   bgImg.src = editorUrl;
-  origImg.src = origUrl;
+
+  if (el("chk-compare-split").checked) {
+    loadOriginalCompareImage(page).catch(() => {});
+  }
 
   editor.setAnnotations(page.annotations);
   if (editor.cropMode) editor.setCropMode(true, page.transform.crop);
@@ -426,18 +507,23 @@ function getScopePayload(scopeSelectValue, rangeExpr) {
 }
 
 async function handleUploadFiles(fileList) {
-  if (!fileList || !fileList.length) return;
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  if (!state.session) {
+    const fresh = await api.createSession();
+    state.setSession(fresh);
+  }
   const wrap = el("upload-progress-wrap");
   const bar = el("upload-progress-bar");
   const txt = el("upload-progress-text");
   wrap.classList.remove("hidden");
   bar.style.width = "6%";
-  txt.textContent = `Preparing ${fileList.length} file(s)...`;
+  txt.textContent = `Preparing ${files.length} file(s)...`;
 
   try {
     const res = await api.uploadFilesUnlimited(
       state.session.session_id,
-      fileList,
+      files,
       (done, total, pagesAdded) => {
         const pct = Math.round((done / total) * 100);
         bar.style.width = `${pct}%`;
@@ -455,6 +541,76 @@ async function handleUploadFiles(fileList) {
   } finally {
     setTimeout(() => wrap.classList.add("hidden"), 1100);
   }
+}
+
+async function executeScopedWithActiveFirst({
+  scopeSpec,
+  runOnScope,
+  onActiveComplete,
+  onAllComplete,
+}) {
+  const targetIds = resolveScopePageIds(scopeSpec, state.pages);
+  if (!targetIds.length) {
+    showToast("No matching pages for this scope.", "error");
+    return;
+  }
+
+  const activeId = state.activePageId;
+  const activeIncluded = activeId && targetIds.includes(activeId);
+
+  if (targetIds.length === 1 || !activeIncluded) {
+    const res = await runOnScope(scopeSpec);
+    state.mergeUpdatedPages(res.session.pages, targetIds);
+    refreshPageCards(targetIds);
+    if (activeIncluded) await loadActivePageIntoStage();
+    if (onActiveComplete) onActiveComplete(res, targetIds);
+    if (onAllComplete) onAllComplete([res], targetIds);
+    return;
+  }
+
+  // Phase 1: Apply to current active page FIRST so user can immediately see & analyse their work
+  const activeRes = await runOnScope({
+    scope: "individual",
+    page_id: activeId,
+    page_ids: [],
+    page_range: "",
+  });
+  const activeUpdated = activeRes.session.pages.filter((p) => p.id === activeId);
+  state.mergeUpdatedPages(activeUpdated, [activeId]);
+  refreshPageCards([activeId]);
+  await loadActivePageIntoStage();
+  if (onActiveComplete) onActiveComplete(activeRes, [activeId]);
+
+  // Phase 2: Process remaining pages in non-blocking chunks in the background
+  const myToken = ++activeBatchToken;
+  const remainingIds = targetIds.filter((id) => id !== activeId);
+  const allResponses = [activeRes];
+  const chunkSize = 6;
+  const statusEl = el("page-status-info");
+  const baseStatus = statusEl.textContent;
+
+  for (let i = 0; i < remainingIds.length; i += chunkSize) {
+    if (myToken !== activeBatchToken) return;
+    const chunk = remainingIds.slice(i, i + chunkSize);
+    const doneSoFar = Math.min(remainingIds.length, i + chunk.length);
+    statusEl.textContent = `${baseStatus} • Applying to other pages (${doneSoFar}/${remainingIds.length})...`;
+    const chunkRes = await runOnScope({
+      scope: "selected",
+      page_id: null,
+      page_ids: chunk,
+      page_range: "",
+    });
+    if (myToken !== activeBatchToken) return;
+    allResponses.push(chunkRes);
+    const chunkSet = new Set(chunk);
+    const updatedChunkPages = chunkRes.session.pages.filter((p) => chunkSet.has(p.id));
+    state.mergeUpdatedPages(updatedChunkPages, chunk);
+    refreshPageCards(chunk);
+    await new Promise((r) => setTimeout(r, 15));
+  }
+
+  statusEl.textContent = baseStatus;
+  if (onAllComplete) onAllComplete(allResponses, targetIds);
 }
 
 function renderAll() {
@@ -494,6 +650,7 @@ async function init() {
   editor = new CanvasEditor({
     canvas: el("annotation-canvas"),
     frame: el("canvas-frame"),
+    viewport: el("canvas-viewport"),
     inlineBox: el("inline-text-box"),
     inlineInput: el("inline-text-input"),
     onBeforeMutate: () => {
@@ -507,8 +664,8 @@ async function init() {
       page.annotations = structuredClone(annotations);
       try {
         const res = await api.saveAnnotations(state.session.session_id, page.id, annotations);
-        state.setSession(res.session);
-        renderPageList();
+        state.setSession(res.session, [page.id]);
+        refreshPageCards([page.id]);
       } catch (err) {
         showToast(err.message, "error");
       }
@@ -544,9 +701,14 @@ function bindUIEvents() {
   });
 
   el("file-input-main").addEventListener("change", (e) => {
-    handleUploadFiles(e.target.files);
+    const picked = Array.from(e.target.files || []);
     e.target.value = "";
+    handleUploadFiles(picked);
   });
+
+  // Prevent browser from navigating away when dropping files outside target zones
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("drop", (e) => e.preventDefault());
 
   const dz = el("dropzone-left");
   dz.addEventListener("click", () => el("file-input-main").click());
@@ -563,15 +725,17 @@ function bindUIEvents() {
     });
   });
   dz.addEventListener("drop", (e) => {
-    if (e.dataTransfer?.files?.length) handleUploadFiles(e.dataTransfer.files);
+    const dropped = Array.from(e.dataTransfer?.files || []);
+    if (dropped.length) handleUploadFiles(dropped);
   });
 
   const vp = el("canvas-viewport");
   vp.addEventListener("dragover", (e) => e.preventDefault());
   vp.addEventListener("drop", (e) => {
-    if (e.dataTransfer?.files?.length) {
+    const dropped = Array.from(e.dataTransfer?.files || []);
+    if (dropped.length) {
       e.preventDefault();
-      handleUploadFiles(e.dataTransfer.files);
+      handleUploadFiles(dropped);
     }
   });
 
@@ -607,24 +771,67 @@ function bindUIEvents() {
   });
 
   el("transform-scope").addEventListener("change", () => {
-    el("transform-range-input").classList.toggle("hidden", el("transform-scope").value !== "range");
+    const isRange = el("transform-scope").value === "range";
+    const inp = el("transform-range-input");
+    inp.classList.toggle("hidden", !isRange);
+    if (isRange) inp.focus();
   });
 
+  const TRANSFORM_LABELS = {
+    rotate_ccw: "Rotated 90° left",
+    rotate_cw: "Rotated 90° right",
+    rotate_180: "Rotated 180°",
+    flip_h: "Flipped horizontally",
+    flip_v: "Flipped vertically",
+    reset_transform: "Reset transforms",
+  };
+
+  async function runTransformAction(scopeSpec, action, rangeInputEl = null) {
+    if (!state.pages.length) return;
+    if (scopeSpec.scope === "range" && !String(scopeSpec.page_range || "").trim()) {
+      showToast("Enter a page range (e.g. 1-3, 5, odd).", "info");
+      rangeInputEl?.focus();
+      return;
+    }
+    try {
+      const targets = resolveScopePageIds(scopeSpec, state.pages);
+      if (!targets.length) {
+        showToast("No matching pages for that selection.", "error");
+        return;
+      }
+      if (state.activePageId && targets.includes(state.activePageId)) {
+        applyInstantTransformCssPreview(action);
+      }
+      await executeScopedWithActiveFirst({
+        scopeSpec,
+        runOnScope: (sc) =>
+          api.applyTransform(state.session.session_id, { ...sc, action }),
+        onAllComplete: (_responses, doneIds) => {
+          if (doneIds.length > 1 || (state.activePageId && !doneIds.includes(state.activePageId))) {
+            const label = TRANSFORM_LABELS[action] || "Updated";
+            showToast(`${label} on ${doneIds.length} page(s).`, "success");
+          }
+        },
+      });
+    } catch (err) {
+      el("page-bg-img").style.transform = "";
+      showToast(err.message, "error");
+    }
+  }
+
   document.querySelectorAll("[data-transform]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      if (!state.pages.length) return;
+    btn.addEventListener("click", () => {
       const scope = el("transform-scope").value;
       const rangeVal = el("transform-range-input").value;
-      try {
-        const res = await api.applyTransform(state.session.session_id, {
-          ...getScopePayload(scope, rangeVal),
-          action: btn.dataset.transform,
-        });
-        state.setSession(res.session);
-        renderAll();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
+      const scopeSpec = getScopePayload(scope, rangeVal);
+      runTransformAction(scopeSpec, btn.dataset.transform, el("transform-range-input"));
+    });
+  });
+
+  document.querySelectorAll("[data-scoped-transform]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const scopeSpec = getRightPanelScopePayload();
+      runTransformAction(scopeSpec, btn.dataset.scopedTransform, el("input-filter-range"));
     });
   });
 
@@ -634,14 +841,23 @@ function bindUIEvents() {
   el("slider-fine-angle").addEventListener("change", async () => {
     if (!state.pages.length) return;
     const scope = el("transform-scope").value;
+    const rangeVal = el("transform-range-input").value;
+    if (scope === "range" && !rangeVal.trim()) {
+      showToast("Enter a page range (e.g. 1-3, 5, odd).", "info");
+      el("transform-range-input").focus();
+      return;
+    }
+    const angle = Number(el("slider-fine-angle").value);
     try {
-      const res = await api.applyTransform(state.session.session_id, {
-        ...getScopePayload(scope, el("transform-range-input").value),
-        action: "set_fine_angle",
-        fine_angle: Number(el("slider-fine-angle").value),
+      await executeScopedWithActiveFirst({
+        scopeSpec: getScopePayload(scope, rangeVal),
+        runOnScope: (sc) =>
+          api.applyTransform(state.session.session_id, {
+            ...sc,
+            action: "set_fine_angle",
+            fine_angle: angle,
+          }),
       });
-      state.setSession(res.session);
-      renderAll();
     } catch (err) {
       showToast(err.message, "error");
     }
@@ -662,29 +878,26 @@ function bindUIEvents() {
   });
   el("btn-crop-clear").addEventListener("click", async () => {
     if (!state.activePage) return;
-    const res = await api.applyTransform(state.session.session_id, {
-      ...getScopePayload(el("transform-scope").value, el("transform-range-input").value),
-      action: "set_crop",
-      crop: null,
-    });
     editor.setCropMode(false);
     el("btn-toggle-crop").classList.remove("active");
     el("crop-bar").classList.add("hidden");
-    state.setSession(res.session);
-    renderAll();
+    await executeScopedWithActiveFirst({
+      scopeSpec: getScopePayload(el("transform-scope").value, el("transform-range-input").value),
+      runOnScope: (sc) =>
+        api.applyTransform(state.session.session_id, { ...sc, action: "set_crop", crop: null }),
+    });
   });
   el("btn-crop-apply").addEventListener("click", async () => {
     if (!state.activePage || !editor.cropRect) return;
-    const res = await api.applyTransform(state.session.session_id, {
-      ...getScopePayload(el("transform-scope").value, el("transform-range-input").value),
-      action: "set_crop",
-      crop: editor.cropRect,
-    });
+    const crop = editor.cropRect;
     editor.setCropMode(false);
     el("btn-toggle-crop").classList.remove("active");
     el("crop-bar").classList.add("hidden");
-    state.setSession(res.session);
-    renderAll();
+    await executeScopedWithActiveFirst({
+      scopeSpec: getScopePayload(el("transform-scope").value, el("transform-range-input").value),
+      runOnScope: (sc) =>
+        api.applyTransform(state.session.session_id, { ...sc, action: "set_crop", crop }),
+    });
   });
 
   // Auto-Detect Page Boundary + White Border + 4-Corner Adjust
@@ -699,24 +912,46 @@ function bindUIEvents() {
 
   el("btn-auto-scan-page").addEventListener("click", async () => {
     if (!state.pages.length) return;
-    const payload = {
-      ...getRightPanelScopePayload(),
-      apply_boundary: true,
-      white_border_pct: Number(el("sl-white-border").value || 5),
-      edge_clean_pct: 0.8,
-      auto_clean_paper: el("chk-auto-clean-paper").checked,
-    };
+    const scopeSpec = getRightPanelScopePayload();
+    const borderPct = Number(el("sl-white-border").value || 5);
+    const autoClean = el("chk-auto-clean-paper").checked;
     try {
-      const res = await api.autoDetectPage(state.session.session_id, payload);
-      state.setSession(res.session);
       editor.setQuadMode(false);
       el("quad-bar").classList.add("hidden");
-      renderAll();
-      const detectedCount = (res.detections || []).filter((d) => d.detected).length;
-      showToast(
-        `Scanned ${res.detections.length} page(s) (${detectedCount} boundaries detected, ${payload.white_border_pct}% white border).`,
-        "success"
-      );
+      state.actualSize = false;
+      state.zoom = 1.0;
+
+      await executeScopedWithActiveFirst({
+        scopeSpec,
+        runOnScope: (sc) =>
+          api.autoDetectPage(state.session.session_id, {
+            ...sc,
+            apply_boundary: true,
+            white_border_pct: borderPct,
+            edge_clean_pct: 1.4,
+            auto_clean_paper: autoClean,
+          }),
+        onActiveComplete: (res, ids) => {
+          if (ids.length === 1 && resolveScopePageIds(scopeSpec, state.pages).length > 1) {
+            showToast("Current page scanned — applying to remaining pages...", "info");
+          }
+        },
+        onAllComplete: (responses, targetIds) => {
+          const allDet = responses.flatMap((r) => r.detections || []);
+          const detectedCount = allDet.filter((d) => d.detected).length;
+          if (detectedCount > 0) {
+            showToast(
+              `Auto-cropped ${detectedCount}/${targetIds.length} page(s) & added ${borderPct}% white border.`,
+              "success"
+            );
+          } else {
+            showToast(
+              `Applied ${borderPct}% white border across ${targetIds.length} page(s).`,
+              "info"
+            );
+          }
+        },
+      });
     } catch (err) {
       showToast(err.message, "error");
     }
@@ -726,14 +961,18 @@ function bindUIEvents() {
     if (!state.pages.length) return;
     const borderPct = Number(el("sl-white-border").value || 0);
     try {
-      const res = await api.applyTransform(state.session.session_id, {
-        ...getRightPanelScopePayload(),
-        action: "set_white_border",
-        white_border_pct: borderPct,
+      await executeScopedWithActiveFirst({
+        scopeSpec: getRightPanelScopePayload(),
+        runOnScope: (sc) =>
+          api.applyTransform(state.session.session_id, {
+            ...sc,
+            action: "set_white_border",
+            white_border_pct: borderPct,
+          }),
+        onAllComplete: (_res, targetIds) => {
+          showToast(`Applied ${borderPct}% white border to ${targetIds.length} page(s).`, "success");
+        },
       });
-      state.setSession(res.session);
-      renderAll();
-      showToast(`Applied ${borderPct}% white border to ${res.affected_indices.length} page(s).`, "success");
     } catch (err) {
       showToast(err.message, "error");
     }
@@ -742,18 +981,22 @@ function bindUIEvents() {
   el("btn-clear-boundary").addEventListener("click", async () => {
     if (!state.pages.length) return;
     try {
-      const res = await api.applyTransform(state.session.session_id, {
-        ...getRightPanelScopePayload(),
-        action: "set_page_quad",
-        page_quad: null,
-        white_border_pct: 0,
-        edge_clean_pct: 0,
-      });
       editor.setQuadMode(false);
       el("quad-bar").classList.add("hidden");
-      state.setSession(res.session);
-      renderAll();
-      showToast("Cleared boundary & white border on scope.", "info");
+      await executeScopedWithActiveFirst({
+        scopeSpec: getRightPanelScopePayload(),
+        runOnScope: (sc) =>
+          api.applyTransform(state.session.session_id, {
+            ...sc,
+            action: "set_page_quad",
+            page_quad: null,
+            white_border_pct: 0,
+            edge_clean_pct: 0,
+          }),
+        onAllComplete: (_res, targetIds) => {
+          showToast(`Cleared boundary & white border on ${targetIds.length} page(s).`, "info");
+        },
+      });
     } catch (err) {
       showToast(err.message, "error");
     }
@@ -786,33 +1029,213 @@ function bindUIEvents() {
     showToast(det.detected ? "Page boundary detected." : "Full frame used.", "info");
   });
 
+  el("btn-quad-rectify").addEventListener("click", () => {
+    if (!editor.quadMode) return;
+    editor.straightenQuad();
+    showToast("Snapped boundary edges to a straight rectangle.", "info");
+  });
+
+  async function applyBoundaryToPages(targetIds, quad, borderPct, edgeCleanPct, autoClean, doneMsg = null) {
+    if (!targetIds.length || !quad) return;
+    const cleanPreset = state.presets.handwritten_clean || { preset: "handwritten_clean" };
+    const quadCopy = quad.map((pt) => [Number(pt[0]), Number(pt[1])]);
+
+    const applyChunk = async (chunkIds) => {
+      const trRes = await api.applyTransform(state.session.session_id, {
+        scope: "selected",
+        page_ids: chunkIds,
+        action: "set_page_quad",
+        page_quad: quadCopy,
+        white_border_pct: borderPct,
+        edge_clean_pct: edgeCleanPct,
+      });
+      const chunkSet = new Set(chunkIds);
+      state.mergeUpdatedPages(trRes.session.pages.filter((p) => chunkSet.has(p.id)), chunkIds);
+
+      if (autoClean) {
+        const noneIds = chunkIds.filter((pid) => {
+          const pg = state.pages.find((p) => p.id === pid);
+          return pg && pg.filter.preset === "none";
+        });
+        if (noneIds.length) {
+          const fRes = await api.applyFilter(state.session.session_id, {
+            scope: "selected",
+            page_ids: noneIds,
+            filter: cleanPreset,
+          });
+          const noneSet = new Set(noneIds);
+          state.mergeUpdatedPages(fRes.session.pages.filter((p) => noneSet.has(p.id)), noneIds);
+        }
+      }
+      refreshPageCards(chunkIds);
+    };
+
+    const activeId = state.activePageId;
+    const activeIncluded = activeId && targetIds.includes(activeId);
+    if (activeIncluded) {
+      await applyChunk([activeId]);
+      await loadActivePageIntoStage();
+    }
+
+    const remainingIds = activeIncluded ? targetIds.filter((id) => id !== activeId) : targetIds;
+    if (!remainingIds.length) {
+      showToast(doneMsg || "Applied page boundary & white border.", "success");
+      return;
+    }
+
+    if (activeIncluded) {
+      showToast("Applied to current page — updating remaining pages...", "info");
+    }
+    const myToken = ++activeBatchToken;
+    const statusEl = el("page-status-info");
+    const baseStatus = statusEl.textContent;
+    const chunkSize = 10;
+
+    for (let i = 0; i < remainingIds.length; i += chunkSize) {
+      if (myToken !== activeBatchToken) return;
+      const chunk = remainingIds.slice(i, i + chunkSize);
+      const doneSoFar = Math.min(remainingIds.length, i + chunk.length);
+      statusEl.textContent = `${baseStatus} • Applying boundary (${doneSoFar}/${remainingIds.length})...`;
+      await applyChunk(chunk);
+      if (myToken !== activeBatchToken) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    statusEl.textContent = baseStatus;
+    showToast(doneMsg || `Applied same boundary & white border to ${targetIds.length} page(s).`, "success");
+  }
+
   el("btn-quad-apply").addEventListener("click", async () => {
     const page = state.activePage;
     if (!page || !editor.quadPts) return;
+    const quad = editor.quadPts.map((pt) => [pt[0], pt[1]]);
     const borderPct = Number(el("sl-white-border").value || 0);
-    const res = await api.applyTransform(state.session.session_id, {
-      scope: "individual",
-      page_id: page.id,
-      action: "set_page_quad",
-      page_quad: editor.quadPts,
-      white_border_pct: borderPct,
-      edge_clean_pct: 0.8,
-    });
+    const edgeClean = page.transform.edge_clean_pct > 0 ? page.transform.edge_clean_pct : 1.2;
+    const autoClean = el("chk-auto-clean-paper").checked;
     editor.setQuadMode(false);
     el("quad-bar").classList.add("hidden");
-    state.setSession(res.session);
-    if (el("chk-auto-clean-paper").checked && page.filter.preset === "none") {
-      const cleanPreset = state.presets.handwritten_clean || { preset: "handwritten_clean" };
-      const fRes = await api.applyFilter(state.session.session_id, {
-        scope: "individual",
-        page_id: page.id,
-        filter: cleanPreset,
-      });
-      state.setSession(fRes.session);
+    try {
+      await applyBoundaryToPages([page.id], quad, borderPct, edgeClean, autoClean);
+    } catch (err) {
+      showToast(err.message || "Failed to apply boundary", "error");
     }
-    renderAll();
-    showToast("Applied page boundary & white border.", "success");
   });
+
+  async function resolveCurrentBoundaryQuad(page) {
+    if (editor.quadMode && editor.quadPts) {
+      const quad = editor.quadPts.map((pt) => [pt[0], pt[1]]);
+      editor.setQuadMode(false);
+      el("quad-bar").classList.add("hidden");
+      return { quad, wasQuadMode: true };
+    }
+    if (Array.isArray(page.transform.page_quad) && page.transform.page_quad.length === 4) {
+      return {
+        quad: page.transform.page_quad.map((pt) => [pt[0], pt[1]]),
+        wasQuadMode: false,
+      };
+    }
+    const det = await api.detectPageQuad(state.session.session_id, page.id);
+    if (det?.detected && Array.isArray(det.quad) && det.quad.length === 4) {
+      return { quad: det.quad, wasQuadMode: false };
+    }
+    return { quad: null, wasQuadMode: false };
+  }
+
+  async function handleApplySameBoundaryToScope(btn, targetIds, doneMsg = null) {
+    const page = state.activePage;
+    if (!page || !state.pages.length) return;
+    await withButtonBusy(btn, "Applying...", async () => {
+      try {
+        const { quad, wasQuadMode } = await resolveCurrentBoundaryQuad(page);
+        if (!quad) {
+          showToast("Auto-Scan or adjust Corners on the current page first.", "info");
+          return;
+        }
+        const borderPct = Number(el("sl-white-border").value || 0);
+        const edgeClean = page.transform.edge_clean_pct > 0 ? page.transform.edge_clean_pct : 1.4;
+        const autoClean = el("chk-auto-clean-paper").checked;
+        await applyBoundaryToPages(targetIds, quad, borderPct, edgeClean, autoClean, doneMsg);
+        if (wasQuadMode && !targetIds.includes(page.id)) {
+          await loadActivePageIntoStage();
+        }
+      } catch (err) {
+        showToast(err.message || "Failed to apply boundary", "error");
+      }
+    });
+    updateButtonsState();
+  }
+
+  function handleApplySameBoundaryToRange(btn, rangeInputEl) {
+    if (!state.pages.length) return;
+    let raw = (rangeInputEl?.value || "").trim();
+    if (!raw) {
+      const rightScope = document.querySelector('input[name="filter-scope"]:checked')?.value;
+      const rightRange = (el("input-filter-range")?.value || "").trim();
+      if (rightScope === "range" && rightRange) {
+        raw = rightRange;
+        if (rangeInputEl) rangeInputEl.value = raw;
+        el("input-boundary-range").value = raw;
+        el("quad-range-input").value = raw;
+      }
+    }
+    if (!raw) {
+      showToast("Enter a page range (e.g. 1-5, 8, odd).", "info");
+      rangeInputEl?.focus();
+      return;
+    }
+    const { indices, error } = parsePageRangeClient(raw, state.pages.length);
+    if (error) {
+      showToast(error, "error");
+      rangeInputEl?.focus();
+      return;
+    }
+    const targetIds = indices.map((i) => state.pages[i].id);
+    handleApplySameBoundaryToScope(
+      btn,
+      targetIds,
+      `Applied same boundary & white border to ${targetIds.length} page(s) (${raw}).`
+    );
+  }
+
+  el("input-boundary-range").addEventListener("input", () => {
+    el("quad-range-input").value = el("input-boundary-range").value;
+  });
+  el("quad-range-input").addEventListener("input", () => {
+    el("input-boundary-range").value = el("quad-range-input").value;
+  });
+  el("input-boundary-range").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      handleApplySameBoundaryToRange(el("btn-apply-boundary-range"), el("input-boundary-range"));
+    }
+  });
+  el("quad-range-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      handleApplySameBoundaryToRange(el("btn-quad-apply-range"), el("quad-range-input"));
+    }
+  });
+
+  el("btn-quad-apply-all").addEventListener("click", () =>
+    handleApplySameBoundaryToScope(
+      el("btn-quad-apply-all"),
+      state.pages.map((p) => p.id),
+      `Applied same boundary & white border to all ${state.pages.length} page(s).`
+    )
+  );
+  el("btn-apply-boundary-all").addEventListener("click", () =>
+    handleApplySameBoundaryToScope(
+      el("btn-apply-boundary-all"),
+      state.pages.map((p) => p.id),
+      `Applied same boundary & white border to all ${state.pages.length} page(s).`
+    )
+  );
+  el("btn-quad-apply-range").addEventListener("click", () =>
+    handleApplySameBoundaryToRange(el("btn-quad-apply-range"), el("quad-range-input"))
+  );
+  el("btn-apply-boundary-range").addEventListener("click", () =>
+    handleApplySameBoundaryToRange(el("btn-apply-boundary-range"), el("input-boundary-range"))
+  );
 
   el("btn-quad-clear").addEventListener("click", async () => {
     const page = state.activePage;
@@ -827,8 +1250,9 @@ function bindUIEvents() {
     });
     editor.setQuadMode(false);
     el("quad-bar").classList.add("hidden");
-    state.setSession(res.session);
-    renderAll();
+    state.setSession(res.session, [page.id]);
+    refreshPageCards([page.id]);
+    await loadActivePageIntoStage();
   });
 
   el("btn-quad-cancel").addEventListener("click", () => {
@@ -861,8 +1285,9 @@ function bindUIEvents() {
     const prev = state.undo(page.id, page.annotations);
     if (!prev) return;
     const res = await api.saveAnnotations(state.session.session_id, page.id, prev);
-    state.setSession(res.session);
-    renderAll();
+    state.setSession(res.session, [page.id]);
+    editor.setAnnotations(prev);
+    refreshPageCards([page.id]);
   });
   el("btn-redo").addEventListener("click", async () => {
     const page = state.activePage;
@@ -870,38 +1295,144 @@ function bindUIEvents() {
     const next = state.redo(page.id, page.annotations);
     if (!next) return;
     const res = await api.saveAnnotations(state.session.session_id, page.id, next);
-    state.setSession(res.session);
-    renderAll();
+    state.setSession(res.session, [page.id]);
+    editor.setAnnotations(next);
+    refreshPageCards([page.id]);
   });
   el("btn-delete-ann").addEventListener("click", () => {
     if (!editor.deleteSelected()) showToast("Select an item on the canvas first.", "info");
   });
 
   window.addEventListener("keydown", (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      if (!el("view-combine").classList.contains("hidden")) {
+        el("btn-combine-download").click();
+      } else if (state.pages.length > 0) {
+        if (e.shiftKey) {
+          el("btn-confirm-export-docx").click();
+        } else {
+          el("btn-quick-download-pdf").click();
+        }
+      } else {
+        showToast("Upload or add pages first to download.", "info");
+      }
+      return;
+    }
     if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
-    if (e.key === "Delete" || e.key === "Backspace") {
+    if (e.code === "Space") {
+      editor.spacePressed = true;
+      if (editor.tool !== "pan") editor.canvas.style.cursor = "grab";
+    } else if (e.key === "Delete" || e.key === "Backspace") {
       editor.deleteSelected();
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+    } else if (mod && e.key.toLowerCase() === "z") {
       e.preventDefault();
       el("btn-undo").click();
     }
   });
+  window.addEventListener("keyup", (e) => {
+    if (e.code === "Space") {
+      editor.spacePressed = false;
+      editor.setTool(editor.tool);
+    }
+  });
 
+  // Zoom, Fit, 1:1 Scrollable View, and Mouse-Wheel Zoom
   el("btn-zoom-in").addEventListener("click", () => {
-    state.zoom = Math.min(2.5, state.zoom + 0.15);
+    state.actualSize = false;
+    state.zoom = Math.min(3.0, state.zoom + 0.2);
     applyStageDimensions();
   });
   el("btn-zoom-out").addEventListener("click", () => {
-    state.zoom = Math.max(0.3, state.zoom - 0.15);
+    state.actualSize = false;
+    state.zoom = Math.max(0.25, state.zoom - 0.2);
     applyStageDimensions();
   });
   el("btn-zoom-fit").addEventListener("click", () => {
+    state.actualSize = false;
     state.zoom = 1.0;
     applyStageDimensions();
   });
+  el("btn-zoom-actual").addEventListener("click", () => {
+    state.actualSize = !state.actualSize;
+    if (!state.actualSize) state.zoom = 1.0;
+    applyStageDimensions();
+  });
+  el("canvas-viewport").addEventListener(
+    "wheel",
+    (e) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        state.actualSize = false;
+        const delta = e.deltaY < 0 ? 0.15 : -0.15;
+        state.zoom = Math.max(0.25, Math.min(3.0, state.zoom + delta));
+        applyStageDimensions();
+      }
+    },
+    { passive: false }
+  );
   window.addEventListener("resize", () => applyStageDimensions());
 
-  el("chk-compare-split").addEventListener("change", updateSplitOverlay);
+  // Automatically re-fit canvas when sidebars or toolbars expand/collapse
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => applyStageDimensions());
+    ro.observe(el("canvas-viewport"));
+  }
+
+  // Minimize / Expand Toolboxes
+  const toggleLeftPanel = () => {
+    el("view-studio").classList.toggle("left-collapsed");
+    setTimeout(() => applyStageDimensions(), 200);
+  };
+  const toggleRightPanel = () => {
+    el("view-studio").classList.toggle("right-collapsed");
+    setTimeout(() => applyStageDimensions(), 200);
+  };
+  el("btn-toggle-left").addEventListener("click", toggleLeftPanel);
+  el("btn-expand-left").addEventListener("click", toggleLeftPanel);
+  el("btn-toggle-right").addEventListener("click", toggleRightPanel);
+  el("btn-expand-right").addEventListener("click", toggleRightPanel);
+  el("btn-toggle-toolbar").addEventListener("click", () => {
+    el("editor-stage").classList.toggle("toolbar-collapsed");
+    setTimeout(() => applyStageDimensions(), 60);
+  });
+
+  // Fullscreen Toggle (native Fullscreen API + CSS zen fallback)
+  function syncFullscreenIcons() {
+    const isFs = Boolean(document.fullscreenElement) || document.body.classList.contains("is-zen-fullscreen");
+    el("icon-fs-enter").classList.toggle("hidden", isFs);
+    el("icon-fs-exit").classList.toggle("hidden", !isFs);
+    el("btn-fullscreen").classList.toggle("active", isFs);
+    el("btn-fullscreen-top").classList.toggle("active", isFs);
+    setTimeout(() => applyStageDimensions(), 80);
+  }
+
+  async function toggleFullscreen() {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+        document.body.classList.remove("is-zen-fullscreen");
+      } else if (document.documentElement.requestFullscreen) {
+        await document.documentElement.requestFullscreen();
+      } else {
+        document.body.classList.toggle("is-zen-fullscreen");
+      }
+    } catch {
+      document.body.classList.toggle("is-zen-fullscreen");
+    }
+    syncFullscreenIcons();
+  }
+  el("btn-fullscreen").addEventListener("click", toggleFullscreen);
+  el("btn-fullscreen-top").addEventListener("click", toggleFullscreen);
+  document.addEventListener("fullscreenchange", syncFullscreenIcons);
+
+  el("chk-compare-split").addEventListener("change", async () => {
+    if (el("chk-compare-split").checked && state.activePage) {
+      await loadOriginalCompareImage(state.activePage);
+    }
+    updateSplitOverlay();
+  });
   const divider = el("split-divider");
   let draggingSplit = false;
   divider.addEventListener("pointerdown", (e) => {
@@ -945,31 +1476,39 @@ function bindUIEvents() {
   el("input-filter-range").addEventListener("input", validateFilterRangePreview);
 
   el("btn-apply-filter").addEventListener("click", async () => {
-    const scope = document.querySelector('input[name="filter-scope"]:checked')?.value || "individual";
+    const scopeSpec = getRightPanelScopePayload();
+    const filterVal = getFilterControlsValue();
     try {
-      const res = await api.applyFilter(state.session.session_id, {
-        ...getScopePayload(scope, el("input-filter-range").value),
-        filter: getFilterControlsValue(),
+      await executeScopedWithActiveFirst({
+        scopeSpec,
+        runOnScope: (sc) =>
+          api.applyFilter(state.session.session_id, { ...sc, filter: filterVal }),
+        onActiveComplete: (_res, ids) => {
+          if (ids.length === 1 && resolveScopePageIds(scopeSpec, state.pages).length > 1) {
+            showToast("Filter applied to current page — updating remaining pages...", "info");
+          }
+        },
+        onAllComplete: (_responses, targetIds) => {
+          showToast(`Applied filter to ${targetIds.length} page(s).`, "success");
+        },
       });
-      state.setSession(res.session);
-      renderAll();
-      showToast(`Applied filter to ${res.affected_indices.length} page(s).`, "success");
     } catch (err) {
       showToast(err.message, "error");
     }
   });
 
   el("btn-reset-filter").addEventListener("click", async () => {
-    const scope = document.querySelector('input[name="filter-scope"]:checked')?.value || "individual";
+    const scopeSpec = getRightPanelScopePayload();
     const noneDefaults = state.presets.none || { preset: "none" };
     try {
-      const res = await api.applyFilter(state.session.session_id, {
-        ...getScopePayload(scope, el("input-filter-range").value),
-        filter: noneDefaults,
+      await executeScopedWithActiveFirst({
+        scopeSpec,
+        runOnScope: (sc) =>
+          api.applyFilter(state.session.session_id, { ...sc, filter: noneDefaults }),
+        onAllComplete: (_responses, targetIds) => {
+          showToast(`Reset filter on ${targetIds.length} page(s).`, "success");
+        },
       });
-      state.setSession(res.session);
-      renderAll();
-      showToast(`Reset filter on ${res.affected_indices.length} page(s).`, "success");
     } catch (err) {
       showToast(err.message, "error");
     }
@@ -980,6 +1519,11 @@ function bindUIEvents() {
   document.querySelectorAll("[data-close]").forEach((btn) => {
     btn.addEventListener("click", () => el(btn.dataset.close).classList.add("hidden"));
   });
+  ["modal-export-pdf", "modal-export-docx"].forEach((id) => {
+    el(id).addEventListener("click", (e) => {
+      if (e.target === el(id)) el(id).classList.add("hidden");
+    });
+  });
 
   el("exp-pdf-scope").addEventListener("change", () => {
     el("exp-pdf-range").disabled = el("exp-pdf-scope").value !== "range";
@@ -988,43 +1532,97 @@ function bindUIEvents() {
     el("exp-docx-range").disabled = el("exp-docx-scope").value !== "range";
   });
 
-  el("btn-confirm-export-pdf").addEventListener("click", async () => {
-    const payload = {
-      ...getScopePayload(el("exp-pdf-scope").value, el("exp-pdf-range").value),
-      page_size: el("exp-pdf-size").value,
-      orientation: el("exp-pdf-orient").value,
-      margin_pt: Number(el("exp-pdf-margin").value || 0),
-      dpi: Number(el("exp-pdf-dpi").value || 200),
-      watermark: el("exp-pdf-watermark").value || null,
-      page_numbers: el("exp-pdf-numbers").checked,
-      filename: el("exp-pdf-name").value || "pdfmaker_document.pdf",
-    };
-    try {
-      const { blob, filename } = await api.exportSessionPdf(state.session.session_id, payload);
-      triggerDownload(blob, filename || payload.filename);
-      el("modal-export-pdf").classList.add("hidden");
-      showToast("PDF exported!", "success");
-    } catch (err) {
-      showToast(err.message, "error");
+  el("modal-export-pdf").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target.tagName === "INPUT") {
+      e.preventDefault();
+      el("btn-confirm-export-pdf").click();
+    }
+  });
+  el("modal-export-docx").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target.tagName === "INPUT") {
+      e.preventDefault();
+      el("btn-confirm-export-docx").click();
     }
   });
 
-  el("btn-confirm-export-docx").addEventListener("click", async () => {
-    const payload = {
-      ...getScopePayload(el("exp-docx-scope").value, el("exp-docx-range").value),
-      mode: el("exp-docx-mode").value,
-      filename: el("exp-docx-name").value || "pdfmaker_document.docx",
-      title: el("exp-docx-title").value || null,
-    };
-    try {
-      const { blob, filename } = await api.exportSessionDocs(state.session.session_id, payload);
-      triggerDownload(blob, filename || payload.filename);
-      el("modal-export-docx").classList.add("hidden");
-      showToast("Converted workspace to .docx!", "success");
-    } catch (err) {
-      showToast(err.message, "error");
+  async function runPdfExportAndDownload(btn, busyLabel = "Generating PDF...") {
+    if (!state.pages.length) {
+      showToast("Upload or add at least one page first.", "error");
+      return;
     }
-  });
+    await withButtonBusy(btn, busyLabel, async () => {
+      try {
+        const scopeVal = el("exp-pdf-scope").value;
+        const payload = {
+          ...getScopePayload(scopeVal, el("exp-pdf-range").value),
+          page_size: el("exp-pdf-size").value,
+          orientation: el("exp-pdf-orient").value,
+          margin_pt: Number(el("exp-pdf-margin").value || 0),
+          dpi: Number(el("exp-pdf-dpi").value || 200),
+          watermark: el("exp-pdf-watermark").value || null,
+          page_numbers: el("exp-pdf-numbers").checked,
+          filename: el("exp-pdf-name").value || "pdfmaker_document.pdf",
+        };
+        const targetCount = resolveScopePageIds(payload, state.pages).length;
+        if (!targetCount) throw new Error("No matching pages selected to export.");
+        showToast(`Preparing browser download (${targetCount} page${targetCount === 1 ? "" : "s"})...`, "info");
+        const { blob, filename, downloadUrl } = await api.exportSessionPdf(
+          state.session.session_id,
+          payload
+        );
+        const outName = filename || payload.filename;
+        const href = triggerDownload(blob, outName, downloadUrl);
+        el("modal-export-pdf").classList.add("hidden");
+        showToast(`Downloading PDF: ${outName}`, "success", href, outName);
+      } catch (err) {
+        showToast(err.message || "PDF export failed", "error");
+      }
+    });
+    updateButtonsState();
+  }
+
+  async function runDocxExportAndDownload(btn, busyLabel = "Creating .docx...") {
+    if (!state.pages.length) {
+      showToast("Upload or add at least one page first.", "error");
+      return;
+    }
+    await withButtonBusy(btn, busyLabel, async () => {
+      try {
+        const payload = {
+          ...getScopePayload(el("exp-docx-scope").value, el("exp-docx-range").value),
+          mode: el("exp-docx-mode").value,
+          filename: el("exp-docx-name").value || "pdfmaker_document.docx",
+          title: el("exp-docx-title").value || null,
+        };
+        const targetCount = resolveScopePageIds(payload, state.pages).length;
+        if (!targetCount) throw new Error("No matching pages selected to export.");
+        showToast(`Converting ${targetCount} page${targetCount === 1 ? "" : "s"} to .docx...`, "info");
+        const { blob, filename, downloadUrl } = await api.exportSessionDocs(
+          state.session.session_id,
+          payload
+        );
+        const outName = filename || payload.filename;
+        const href = triggerDownload(blob, outName, downloadUrl);
+        el("modal-export-docx").classList.add("hidden");
+        showToast(`Downloading Word doc: ${outName}`, "success", href, outName);
+      } catch (err) {
+        showToast(err.message || "DOCX export failed", "error");
+      }
+    });
+    updateButtonsState();
+  }
+
+  el("btn-quick-download-pdf").addEventListener("click", () =>
+    runPdfExportAndDownload(el("btn-quick-download-pdf"), "Downloading...")
+  );
+
+  el("btn-confirm-export-pdf").addEventListener("click", () =>
+    runPdfExportAndDownload(el("btn-confirm-export-pdf"), "Generating PDF...")
+  );
+
+  el("btn-confirm-export-docx").addEventListener("click", () =>
+    runDocxExportAndDownload(el("btn-confirm-export-docx"), "Creating .docx...")
+  );
 
   // PDF <-> Docs Converter Forms
   el("conv-pdf-file").addEventListener("change", (e) => {
@@ -1038,30 +1636,41 @@ function bindUIEvents() {
     e.preventDefault();
     const file = el("conv-pdf-file").files[0];
     if (!file) return;
-    try {
-      const { blob, filename } = await api.convertPdfToDocs(
-        file,
-        el("conv-pdf-mode").value,
-        el("conv-pdf-range").value
-      );
-      triggerDownload(blob, filename || file.name.replace(/\.pdf$/i, ".docx"));
-      showToast("Converted PDF to .docx!", "success");
-    } catch (err) {
-      showToast(err.message, "error");
-    }
+    const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+    await withButtonBusy(submitBtn, "Converting to .docx...", async () => {
+      try {
+        const { blob, filename, downloadUrl } = await api.convertPdfToDocs(
+          file,
+          el("conv-pdf-mode").value,
+          el("conv-pdf-range").value
+        );
+        const outName = filename || file.name.replace(/\.pdf$/i, ".docx");
+        const href = triggerDownload(blob, outName, downloadUrl);
+        showToast(`Converted PDF: ${outName}`, "success", href, outName);
+      } catch (err) {
+        showToast(err.message || "Conversion failed", "error");
+      }
+    });
   });
 
   el("form-docs-to-pdf").addEventListener("submit", async (e) => {
     e.preventDefault();
     const file = el("conv-doc-file").files[0];
     if (!file) return;
-    try {
-      const { blob, filename } = await api.convertDocsToPdf(file, el("conv-doc-size").value);
-      triggerDownload(blob, filename || file.name.replace(/\.[^.]+$/, ".pdf"));
-      showToast("Converted document to .pdf!", "success");
-    } catch (err) {
-      showToast(err.message, "error");
-    }
+    const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+    await withButtonBusy(submitBtn, "Converting to .pdf...", async () => {
+      try {
+        const { blob, filename, downloadUrl } = await api.convertDocsToPdf(
+          file,
+          el("conv-doc-size").value
+        );
+        const outName = filename || file.name.replace(/\.[^.]+$/, ".pdf");
+        const href = triggerDownload(blob, outName, downloadUrl);
+        showToast(`Converted document: ${outName}`, "success", href, outName);
+      } catch (err) {
+        showToast(err.message || "Conversion failed", "error");
+      }
+    });
   });
 
   // Combine PDFs View
@@ -1173,27 +1782,32 @@ function bindUIEvents() {
     cdz.addEventListener(ev, (e) => { e.preventDefault(); cdz.classList.remove("drag-over"); });
   });
   cdz.addEventListener("drop", (e) => {
-    if (e.dataTransfer?.files?.length) addFilesToCombine(e.dataTransfer.files);
+    const dropped = Array.from(e.dataTransfer?.files || []);
+    if (dropped.length) addFilesToCombine(dropped);
   });
   el("combine-file-input").addEventListener("change", (e) => {
-    addFilesToCombine(e.target.files);
+    const picked = Array.from(e.target.files || []);
     e.target.value = "";
+    addFilesToCombine(picked);
   });
 
   el("btn-combine-download").addEventListener("click", async () => {
     if (!combineQueue.length) return;
-    try {
-      const fname = el("combine-out-name").value || "combined_document.pdf";
-      const { blob, filename } = await api.combinePdfs(
-        combineQueue,
-        fname,
-        el("combine-bookmarks").checked
-      );
-      triggerDownload(blob, filename || fname);
-      showToast(`Combined ${combineQueue.length} PDF(s)!`, "success");
-    } catch (err) {
-      showToast(err.message, "error");
-    }
+    await withButtonBusy(el("btn-combine-download"), "Combining PDFs...", async () => {
+      try {
+        const fname = el("combine-out-name").value || "combined_document.pdf";
+        const { blob, filename, downloadUrl } = await api.combinePdfs(
+          combineQueue,
+          fname,
+          el("combine-bookmarks").checked
+        );
+        const outName = filename || fname;
+        const href = triggerDownload(blob, outName, downloadUrl);
+        showToast(`Combined ${combineQueue.length} PDF(s)!`, "success", href, outName);
+      } catch (err) {
+        showToast(err.message || "Combine failed", "error");
+      }
+    });
   });
 
   el("btn-combine-to-workspace").addEventListener("click", async () => {
@@ -1203,7 +1817,8 @@ function bindUIEvents() {
       const { blob, filename } = await api.combinePdfs(
         combineQueue,
         fname,
-        el("combine-bookmarks").checked
+        el("combine-bookmarks").checked,
+        { directBrowserDownload: false }
       );
       const mergedFile = new File([blob], filename || fname, { type: "application/pdf" });
       await handleUploadFiles([mergedFile]);

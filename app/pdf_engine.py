@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import io
+import os
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -232,10 +234,14 @@ def render_page_base_pil(
         raw_img = Image.new("RGB", (w, h), (255, 255, 255))
     elif page.source_type == "image":
         src_path = session_dir / page.source_file_rel
+        mult = 2.0 if (include_quad and page.transform.page_quad) else 1.35
         with Image.open(src_path) as im:
+            if max_dim and im.format == "JPEG":
+                target = int(max_dim * mult)
+                im.draft("RGB", (target, target))
             raw_img = im.convert("RGB")
-        if max_dim and max(raw_img.size) > max_dim * 1.4:
-            raw_img.thumbnail((int(max_dim * 1.4), int(max_dim * 1.4)), Image.Resampling.LANCZOS)
+        if max_dim and max(raw_img.size) > max_dim * mult:
+            raw_img.thumbnail((int(max_dim * mult), int(max_dim * mult)), Image.Resampling.LANCZOS)
     elif page.source_type == "pdf":
         src_path = session_dir / page.source_file_rel
         with pymupdf.open(src_path) as pdf_doc:
@@ -551,6 +557,43 @@ def _compute_target_page_dims(
     return w, h
 
 
+def _can_preserve_vector_pdf(page: PageRecord) -> bool:
+    return (
+        page.source_type == "pdf"
+        and page.filter.preset == "none"
+        and not page.transform.flip_h
+        and not page.transform.flip_v
+        and page.transform.page_quad is None
+        and page.transform.white_border_pct == 0
+        and abs(page.transform.fine_angle) < 0.05
+    )
+
+
+def _render_raster_pdf_item(
+    session_dir: Path,
+    page: PageRecord,
+    req: ExportPdfRequest,
+    max_export_dim: int,
+) -> Tuple[int, int, bytes, float]:
+    rendered = render_page_base_pil(
+        session_dir,
+        page,
+        dpi=req.dpi,
+        max_dim=max_export_dim,
+        apply_filter=True,
+    )
+    img_w, img_h = rendered.size
+    px_to_pt = 72.0 / float(req.dpi if page.source_type == "pdf" else 150.0)
+    img_buf = io.BytesIO()
+    if page.filter.preset in ("handwritten_bw", "bleed_through_killer") or (
+        page.filter.preset == "omnifix" and not page.filter.preserve_color
+    ):
+        rendered.save(img_buf, format="PNG", compress_level=3)
+    else:
+        rendered.save(img_buf, format="JPEG", quality=req.quality)
+    return img_w, img_h, img_buf.getvalue(), px_to_pt
+
+
 def export_pages_to_pdf_bytes(
     session_dir: Path,
     pages: List[PageRecord],
@@ -560,20 +603,33 @@ def export_pages_to_pdf_bytes(
     out_doc = pymupdf.open()
     open_pdf_cache: Dict[str, pymupdf.Document] = {}
     total_out = len(pages)
+    # Scale raster cap to chosen export DPI (~1575px @ 150 DPI, ~2100px @ 200 DPI, ~3150px @ 300 DPI)
+    max_export_dim = min(3600, max(1500, int(round(req.dpi * 10.5))))
+
+    is_vector = [_can_preserve_vector_pdf(p) for p in pages]
+    raster_indices = [i for i, vec in enumerate(is_vector) if not vec]
+    rendered_raster: Dict[int, Tuple[int, int, bytes, float]] = {}
+
+    if len(raster_indices) > 1:
+        workers = min(6, os.cpu_count() or 4, len(raster_indices))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                idx: pool.submit(
+                    _render_raster_pdf_item, session_dir, pages[idx], req, max_export_dim
+                )
+                for idx in raster_indices
+            }
+            for idx, fut in futures.items():
+                rendered_raster[idx] = fut.result()
+    elif len(raster_indices) == 1:
+        idx = raster_indices[0]
+        rendered_raster[idx] = _render_raster_pdf_item(
+            session_dir, pages[idx], req, max_export_dim
+        )
 
     try:
         for out_idx, page in enumerate(pages):
-            can_preserve_vector = (
-                page.source_type == "pdf"
-                and page.filter.preset == "none"
-                and not page.transform.flip_h
-                and not page.transform.flip_v
-                and page.transform.page_quad is None
-                and page.transform.white_border_pct == 0
-                and abs(page.transform.fine_angle) < 0.05
-            )
-
-            if can_preserve_vector:
+            if is_vector[out_idx]:
                 rel = page.source_file_rel
                 if rel not in open_pdf_cache:
                     open_pdf_cache[rel] = pymupdf.open(session_dir / rel)
@@ -640,13 +696,7 @@ def export_pages_to_pdf_bytes(
                 _draw_annotations_pdf(out_page, target_rect, page.annotations)
 
             else:
-                # Render transformed + filtered base image at export DPI
-                rendered = render_page_base_pil(
-                    session_dir, page, dpi=req.dpi, max_dim=None, apply_filter=True
-                )
-                img_w, img_h = rendered.size
-                # Compute natural points from dpi (or 72/96 scale for images)
-                px_to_pt = 72.0 / float(req.dpi if page.source_type == "pdf" else 150.0)
+                img_w, img_h, img_bytes, px_to_pt = rendered_raster[out_idx]
                 nat_w = img_w * px_to_pt
                 nat_h = img_h * px_to_pt
                 page_w, page_h = _compute_target_page_dims(nat_w, nat_h, req)
@@ -661,12 +711,7 @@ def export_pages_to_pdf_bytes(
                 dy = (page_h - draw_h) / 2.0
                 target_rect = pymupdf.Rect(dx, dy, dx + draw_w, dy + draw_h)
 
-                img_buf = io.BytesIO()
-                if page.filter.preset in ("handwritten_bw", "bleed_through_killer"):
-                    rendered.save(img_buf, format="PNG", optimize=True)
-                else:
-                    rendered.save(img_buf, format="JPEG", quality=req.quality, optimize=True)
-                out_page.insert_image(target_rect, stream=img_buf.getvalue())
+                out_page.insert_image(target_rect, stream=img_bytes)
                 _draw_annotations_pdf(out_page, target_rect, page.annotations)
 
             # Optional page numbers

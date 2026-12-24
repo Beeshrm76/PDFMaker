@@ -99,11 +99,56 @@ class HandwrittenFilterTests(unittest.TestCase):
             remove_lines=True,
             preserve_color=False,
         )
-        out = enhance_document_image(raw, settings)
+        out = enhance_document_image(settings=settings, image=raw)
         arr = np.asarray(out)
         # Check empty ruled line area at y=60 (away from handwriting) is pure white
         line_band = arr[55:66, 40:650]
         self.assertGreater(line_band.min(), 235)
+
+    def test_omnifix_preserves_letters_and_removes_stains_shadows_and_specks(self):
+        """OmniFix should isolate crisp letters (even in harsh shadows) while erasing smudges & dust."""
+        w, h = 700, 500
+        y_g, x_g = np.mgrid[0:h, 0:w].astype(np.float32)
+        paper = np.full((h, w), 236.0, dtype=np.float32)
+        # Harsh dark diagonal shadow across lower half
+        shadow = (y_g > 280).astype(np.float32) * 85.0
+        lum = paper - shadow
+        arr = np.stack([lum, lum - 3, lum - 10], axis=-1)
+        # Broad circular coffee stain / smudge (lum ~ 165) in upper-right empty area
+        stain_dist = np.hypot(x_g - 520.0, y_g - 130.0)
+        stain_mask = stain_dist < 42.0
+        arr[stain_mask, 0] -= 42.0
+        arr[stain_mask, 1] -= 52.0
+        arr[stain_mask, 2] -= 65.0
+
+        img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+        draw = ImageDraw.Draw(img)
+
+        # Stray isolated 2x2 dust speckles far away in margin
+        for sx, sy in [(80, 70), (140, 85), (610, 230)]:
+            draw.rectangle([sx, sy, sx + 1, sy + 1], fill=(80, 80, 85))
+
+        # Handwritten blue strokes including a sharp shadow-crossing letter & dotted 'i'
+        draw.line([(120, 340), (170, 300), (210, 380), (260, 320)], fill=(18, 46, 150), width=5)
+        # 'i' stem + crisp dot just above stem
+        draw.line([(300, 330), (300, 380)], fill=(18, 46, 150), width=5)
+        draw.ellipse([296, 308, 304, 316], fill=(18, 46, 150))
+
+        out = enhance_document_image(img, PRESET_DEFAULTS["omnifix"])
+        oarr = np.asarray(out)
+
+        # Harsh shadow region away from ink must become pure white
+        self.assertGreater(oarr[420:480, 420:650].min(), 245)
+        # Coffee smudge/stain must be wiped to pure white
+        self.assertGreater(oarr[95:165, 485:555].min(), 245)
+        # Isolated dust specks in margin must be erased
+        self.assertGreater(oarr[60:95, 70:155].min(), 245)
+        # Real letters & 'i' dot inside shadowed zone must stay dark & preserve blue ink
+        self.assertLess(oarr[305:320, 293:308].min(), 120)
+        ink = oarr[300:385, 118:305]
+        ink_mask = ink.mean(axis=-1) < 160
+        self.assertGreater(int(np.sum(ink_mask)), 700)
+        self.assertGreater(float(ink[ink_mask][:, 2].mean()), float(ink[ink_mask][:, 0].mean()) + 30.0)
 
 
 if __name__ == "__main__":
